@@ -920,12 +920,7 @@ struct FilterBar: View {
                         // Cached mail stays browsable; queued work is counted
                         // here instead of repeated in an error banner.
                         Image(systemName: "wifi.slash")
-                        Text(OfflinePolicy.offlineStatusLabel(
-                            queuedSends: store.scheduledSends.filter {
-                                OfflinePolicy.isWaitingForConnection(sendAt: $0.sendAt)
-                            }.count,
-                            localDrafts: store.localDrafts.count,
-                            pendingEdits: store.pendingThreadOpCount))
+                        Text(offlineStatus)
                             .accessibilityIdentifier("syncStatusOffline")
                     } else if store.syncStatus.isEmpty {
                         Image(systemName: "arrow.clockwise")
@@ -938,11 +933,13 @@ struct FilterBar: View {
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: 104, alignment: .trailing)
             }
             .buttonStyle(.plain)
             .help(store.demoMode ? "Fictional mail — syncing is disabled"
-                  : store.isOffline ? "Offline — showing cached mail. Queued edits, drafts and sends go out when you're back online. Click to retry."
-                  : "Sync now (Cmd-Shift-R)")
+                  : store.isOffline ? "\(offlineStatus). Click to retry."
+                  : store.syncStatus.isEmpty ? "Sync now (Cmd-Shift-R)" : store.syncStatus)
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(store.demoMode)
         }
@@ -1357,6 +1354,15 @@ struct FilterBar: View {
 
     private func activeChip(_ title: String, remove: @escaping () -> Void) -> some View {
         ActiveFilterChip(title: title, remove: remove)
+    }
+
+    private var offlineStatus: String {
+        OfflinePolicy.offlineStatusLabel(
+            queuedSends: store.scheduledSends.filter {
+                OfflinePolicy.isWaitingForConnection(sendAt: $0.sendAt)
+            }.count,
+            localDrafts: store.localDrafts.count,
+            pendingEdits: store.pendingThreadOpCount)
     }
 
     private var lastSync: Date? {
@@ -1880,6 +1886,8 @@ struct ThreadRow: View, Equatable {
         .pmPointingHandCursor()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(model.display.accessibilityLabel)
+        .accessibilityValue(isChecked ? "Selected for bulk actions" : "Not selected for bulk actions")
+        .accessibilityAction(named: isChecked ? "Deselect" : "Select") { onToggleCheck(false) }
         .accessibilityAction(named: "Archive", onArchive)
         .accessibilityAction(named: "Trash", onTrash)
         .accessibilityAction(named: thread.isStarred ? "Unstar" : "Star", onStar)

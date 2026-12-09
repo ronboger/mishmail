@@ -17,88 +17,62 @@ struct HTMLBodyLoadKey: Equatable {
     }
 }
 
-/// Bounded LRU of settled HTML body heights. Re-open uses the cached height
-/// immediately so the card frame does not jump after paint.
-///
-/// Height depends on layout inputs, not just content: the key includes
-/// `fontScale` (like `HTMLBodyLoadKey.poolKey`) and each entry records the
-/// container width it was measured at. A lookup that knows its width rejects
-/// entries measured at a different width (split was resized); a lookup that
-/// does not (pre-layout placeholder) accepts the entry best-effort and is
-/// corrected by the real measurement.
+/// Recently measured heights at actual layout widths. Keep both widths when a
+/// message moves between the reading pane and split compose.
 struct HTMLBodyHeightCache {
-    struct Entry: Equatable {
-        var height: CGFloat
-        var width: CGFloat
+    private struct Entry {
+        let key: String
+        let width: CGFloat
+        let height: CGFloat
+
+        func matches(_ key: String, width: CGFloat) -> Bool {
+            self.key == key && abs(self.width - width) <= 1
+        }
     }
 
-    /// Widths within this many points reuse the cached height (autoresize /
-    /// pixel-alignment rounding); anything larger reflows the layout.
-    static let widthTolerance: CGFloat = 1
-
-    let capacity: Int
-    private(set) var entries: [String: Entry] = [:]
-    private(set) var order: [String] = []
+    private let capacity: Int
+    private var entries: [Entry] = []
 
     init(capacity: Int = 64) {
         self.capacity = max(1, capacity)
     }
 
-    static func key(contentID: String, fontScale: Double) -> String {
-        "\(contentID)|f=\(String(format: "%.3f", fontScale))"
-    }
-
-    mutating func height(for key: String, width: CGFloat?) -> CGFloat? {
-        guard let entry = entries[key] else { return nil }
-        if let width, abs(entry.width - width) > Self.widthTolerance {
-            return nil
+    mutating func height(for key: String, width: CGFloat) -> CGFloat? {
+        guard let index = entries.lastIndex(where: { $0.matches(key, width: width) }) else { return nil }
+        let entry = entries[index]
+        if index != entries.count - 1 {
+            entries.remove(at: index)
+            entries.append(entry)
         }
-        touch(key)
         return entry.height
     }
 
     mutating func store(_ height: CGFloat, width: CGFloat, for key: String) {
         guard height > 0, width > 0 else { return }
-        entries[key] = Entry(height: height, width: width)
-        touch(key)
-        while order.count > capacity, let evicted = order.first {
-            order.removeFirst()
-            entries.removeValue(forKey: evicted)
+        entries.removeAll { $0.matches(key, width: width) }
+        if let oldest = entries.firstIndex(where: { $0.key == key }),
+           entries[(oldest + 1)...].contains(where: { $0.key == key }) {
+            entries.remove(at: oldest)
         }
-    }
-
-    mutating func removeAll() {
-        entries.removeAll(keepingCapacity: true)
-        order.removeAll(keepingCapacity: true)
-    }
-
-    private mutating func touch(_ key: String) {
-        order.removeAll { $0 == key }
-        order.append(key)
+        entries.append(Entry(key: key, width: width, height: height))
+        if entries.count > capacity { entries.removeFirst() }
     }
 }
 
-/// Shared process-wide height cache used by `HTMLBodyView`.
 enum HTMLBodyHeightCacheStore {
     private static let lock = NSLock()
     private static var cache = HTMLBodyHeightCache()
 
-    /// `width` nil means "layout width unknown yet" — the entry is applied as
-    /// a pre-paint placeholder and later corrected by a real measurement.
-    static func height(contentID: String, fontScale: Double,
-                       width: CGFloat?) -> CGFloat? {
-        let key = HTMLBodyHeightCache.key(contentID: contentID, fontScale: fontScale)
+    static func height(for key: HTMLBodyLoadKey, width: CGFloat) -> CGFloat? {
         lock.lock()
         defer { lock.unlock() }
-        return cache.height(for: key, width: width)
+        return cache.height(for: key.poolKey, width: width)
     }
 
-    static func store(_ height: CGFloat, contentID: String, fontScale: Double,
-                      width: CGFloat) {
-        let key = HTMLBodyHeightCache.key(contentID: contentID, fontScale: fontScale)
+    static func store(_ height: CGFloat, for key: HTMLBodyLoadKey, width: CGFloat) {
         lock.lock()
         defer { lock.unlock() }
-        cache.store(height, width: width, for: key)
+        cache.store(height, width: width, for: key.poolKey)
     }
 }
 
@@ -315,9 +289,11 @@ struct HTMLHeightStability {
     /// sample, so the duplicate filter above never quiets it — one core pegged
     /// until quit. The JS freeze machine only catches monotone co-growth.
     var maxFlips = 3
-    /// Consecutive agreeing samples at a genuinely new height (image load,
-    /// pane resize) that release the freeze.
-    var unlatchSamples = 5
+    /// JS posts at most two agreeing samples. Both must agree before
+    /// accepting the smaller member of a previously oscillating pair.
+    let unlatchSamples = 2
+    private var triedSmallerHeight = false
+    private var smallerOscillationHeight: CGFloat?
 
     private(set) var lastHeight: CGFloat?
     /// Two samples ago — an oscillation returns here while differing from last.
@@ -334,6 +310,8 @@ struct HTMLHeightStability {
         stableSamples = 0
         flipCount = 0
         latchedHeight = nil
+        triedSmallerHeight = false
+        smallerOscillationHeight = nil
         escapeHeight = nil
         escapeCount = 0
     }
@@ -346,10 +324,17 @@ struct HTMLHeightStability {
                 return Observation(shouldPublish: false, isStable: true,
                                    height: latched)
             }
+            // A height outside both oscillating values is new content. A resize
+            // observer may send it only once when the document is already stable.
+            if let smallerOscillationHeight, abs(height - smallerOscillationHeight) > tolerance {
+                reset()
+                return observe(height)
+            }
             if let escape = escapeHeight, abs(height - escape) <= tolerance {
                 escapeCount += 1
-                if escapeCount >= unlatchSamples {
+                if escapeCount >= unlatchSamples, !triedSmallerHeight {
                     reset()
+                    triedSmallerHeight = true
                     lastHeight = height
                     return Observation(shouldPublish: true, isStable: false,
                                        height: height)
@@ -371,7 +356,6 @@ struct HTMLHeightStability {
 
         if abs(last - height) <= tolerance {
             stableSamples += 1
-            flipCount = 0
             return Observation(
                 shouldPublish: false,
                 isStable: stableSamples >= requiredStableSamples,
@@ -391,6 +375,11 @@ struct HTMLHeightStability {
             // Freeze on the taller value so no content is clipped; publish it
             // once (stable) and go quiet.
             let latched = max(height, previousHeight ?? height)
+            smallerOscillationHeight = min(height, previousHeight ?? height)
+            if height < latched {
+                escapeHeight = height
+                escapeCount = 1
+            }
             latchedHeight = latched
             lastHeight = latched
             return Observation(shouldPublish: true, isStable: true,

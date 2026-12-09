@@ -6,6 +6,11 @@ minor versions may still change behavior.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
+- Message cards keep their measured height when reopened. Quoted text and late-loading images can still resize a card when its content changes.
+- The reading pane keeps the reply editor in place during layout updates. Mailbox sync status and long thread summaries also have more stable layouts.
+
 - **A draft no longer disappears from Drafts while you write it.** Each
   autosave removed the old draft from the local mailbox and wrote nothing new
   until compose closed. A new-message draft vanished from the Drafts list, and

@@ -106,22 +106,37 @@ final class HTMLBodyPerformanceTests: XCTestCase {
         }
     }
 
-    // A real post-freeze change (image load, pane resize) must escape the
-    // latch once the new height proves itself with consecutive agreement.
-    func testHeightTrackerUnlatchesOnSustainedNewHeight() {
+    // An image can finish loading without producing a second resize event.
+    func testHeightTrackerUnlatchesOnNewMeasurementOutsideOscillation() {
         var tracker = HTMLHeightStability()
         for h in [CGFloat(396), 592, 396, 592, 396] { _ = tracker.observe(h) }
         XCTAssertNotNil(tracker.latchedHeight)
 
-        for _ in 0..<4 {
-            let obs = tracker.observe(900)
-            XCTAssertFalse(obs.shouldPublish)
-            XCTAssertEqual(obs.height, 592)
-        }
         let released = tracker.observe(900)
         XCTAssertEqual(released,
                        .init(shouldPublish: true, isStable: false, height: 900))
         XCTAssertNil(tracker.latchedHeight)
+    }
+
+    func testHeightTrackerAcceptsSmallerSettledMemberWithinBridgeRepeatLimit() {
+        var tracker = HTMLHeightStability()
+        for h: CGFloat in [396, 592, 396, 592, 396] { _ = tracker.observe(h) }
+        // The first 396 triggered the latch. JS permits just one duplicate.
+        XCTAssertEqual(tracker.observe(396), .init(shouldPublish: true, isStable: false, height: 396))
+        XCTAssertNil(tracker.latchedHeight)
+    }
+
+    func testDuplicateBridgeReportsCannotRestartOscillationIndefinitely() {
+        var tracker = HTMLHeightStability()
+        var published = 0
+        for _ in 0..<50 {
+            for h: CGFloat in [400, 400, 600, 600] where tracker.observe(h).shouldPublish {
+                published += 1
+            }
+        }
+        XCTAssertLessThan(published, 16)
+        XCTAssertEqual(tracker.latchedHeight, 600)
+        XCTAssertTrue(tracker.observe(900).shouldPublish)
     }
 
     func testHeightTrackerResetForNewDocument() {
@@ -150,13 +165,13 @@ final class HTMLBodyPerformanceTests: XCTestCase {
         var cache = HTMLBodyHeightCache(capacity: 2)
         cache.store(100, width: 700, for: "a")
         cache.store(200, width: 700, for: "b")
-        XCTAssertEqual(cache.height(for: "a", width: nil), 100) // a now most recent
+        XCTAssertEqual(cache.height(for: "a", width: 700), 100) // a now most recent
 
         cache.store(300, width: 700, for: "c")
 
-        XCTAssertNil(cache.height(for: "b", width: nil))
-        XCTAssertEqual(cache.height(for: "a", width: nil), 100)
-        XCTAssertEqual(cache.height(for: "c", width: nil), 300)
+        XCTAssertNil(cache.height(for: "b", width: 700))
+        XCTAssertEqual(cache.height(for: "a", width: 700), 100)
+        XCTAssertEqual(cache.height(for: "c", width: 700), 300)
     }
 
     func testHeightCacheIgnoresNonPositive() {
@@ -164,20 +179,9 @@ final class HTMLBodyPerformanceTests: XCTestCase {
         cache.store(0, width: 700, for: "a")
         cache.store(-10, width: 700, for: "b")
         cache.store(100, width: 0, for: "c")
-        XCTAssertNil(cache.height(for: "a", width: nil))
-        XCTAssertNil(cache.height(for: "b", width: nil))
-        XCTAssertNil(cache.height(for: "c", width: nil))
-    }
-
-    func testHeightCacheKeyIncludesFontScale() {
-        // Same content at a different reading-pane scale lays out differently;
-        // the key must diverge like HTMLBodyLoadKey.poolKey does.
-        XCTAssertNotEqual(
-            HTMLBodyHeightCache.key(contentID: "m1:full", fontScale: 1.0),
-            HTMLBodyHeightCache.key(contentID: "m1:full", fontScale: 1.25))
-        XCTAssertEqual(
-            HTMLBodyHeightCache.key(contentID: "m1:full", fontScale: 1.0),
-            "m1:full|f=1.000")
+        XCTAssertNil(cache.height(for: "a", width: 700))
+        XCTAssertNil(cache.height(for: "b", width: 700))
+        XCTAssertNil(cache.height(for: "c", width: 700))
     }
 
     func testHeightCacheRejectsMismatchedWidth() {
@@ -186,9 +190,11 @@ final class HTMLBodyPerformanceTests: XCTestCase {
 
         // Split resized: a differently-laid-out width must not reuse the height.
         XCTAssertNil(cache.height(for: "a", width: 500))
-        // Sub-tolerance jitter and unknown width both reuse it.
+        // Sub-point rounding can reuse it.
         XCTAssertEqual(cache.height(for: "a", width: 700.5), 400)
-        XCTAssertEqual(cache.height(for: "a", width: nil), 400)
+        cache.store(650, width: 500, for: "a")
+        XCTAssertEqual(cache.height(for: "a", width: 500), 650)
+        XCTAssertEqual(cache.height(for: "a", width: 700), 400)
     }
 
     func testPoolLedgerPrefersFreeThenStealsOldestPrerender() {

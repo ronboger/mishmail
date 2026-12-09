@@ -27,7 +27,9 @@ final class HTMLBodyHeightLoopTests: XCTestCase {
         }
 
         func apply(_ body: Any?) {
-            guard let n = body as? NSNumber else { return }
+            guard let sample = body as? [String: NSNumber],
+                  let n = sample["height"], let w = sample["width"],
+                  abs(w.doubleValue - webView.bounds.width) <= 1 else { return }
             reports += 1
             let observation = stability.observe(
                 HTMLBodyLayout.clampContentHeight(CGFloat(truncating: n)))
@@ -81,6 +83,7 @@ final class HTMLBodyHeightLoopTests: XCTestCase {
         <div style="flex:1">a</div><div>footer</div></div>
         """),
         ("table min-height 80vh", "<table style=\"min-height:80vh;width:100%\"><tr><td>row</td></tr></table>"),
+        ("percentage height", "<div style=\"height:100%\"><p>content</p></div>"),
         ("calc 100vh", "<div style=\"height:calc(100vh - 20px)\">calc</div><p>tail</p>"),
         ("padding 50vh", "<div style=\"padding-bottom:50vh\">pad</div>"),
         ("stylesheet vh", """

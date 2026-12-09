@@ -726,16 +726,18 @@ enum HTMLBodyLayout {
              stable) and then suppressed until the height changes. */
           function postHeight(h){
             h = Math.min(Math.max(h, MIN_H), MAX_CONTENT_H);
-            if (h === window.__mmLastPostedH) {
+            var w = viewportWidth();
+            if (h === window.__mmLastPostedH && w === window.__mmLastPostedW) {
               if (window.__mmPostRepeats >= 1) return h;
               window.__mmPostRepeats += 1;
             } else {
               window.__mmLastPostedH = h;
+              window.__mmLastPostedW = w;
               window.__mmPostRepeats = 0;
             }
             try {
               if (window.webkit && webkit.messageHandlers && webkit.messageHandlers[HANDLER]) {
-                webkit.messageHandlers[HANDLER].postMessage(h);
+                webkit.messageHandlers[HANDLER].postMessage({height:h, width:w});
               }
             } catch (e) {}
             return h;
@@ -948,7 +950,7 @@ enum HTMLBodyLayout {
             } catch (e) {}
           }
 
-          return report();
+          return {height:report(), width:viewportWidth()};
         })();
         """
     }()

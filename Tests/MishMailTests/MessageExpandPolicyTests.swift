@@ -36,35 +36,8 @@ final class MessageExpandPolicyTests: XCTestCase {
         XCTAssertEqual(policy.applyingExpand(id: "a", currently: next), ["a", "b"])
     }
 
-    func testInitialExpandedIdsSingleUsesLastOnly() {
-        let ids = MessageExpandPolicy.initialExpandedIds(
-            policy: .single,
-            nonDraftIds: ["m1", "m2", "m3"],
-            lastNonDraftId: "m3")
-        XCTAssertEqual(ids, ["m3"])
-    }
-
-    func testInitialExpandedIdsSingleEmptyWhenNoLast() {
-        let ids = MessageExpandPolicy.initialExpandedIds(
-            policy: .single,
-            nonDraftIds: ["m1"],
-            lastNonDraftId: nil)
-        XCTAssertEqual(ids, [])
-    }
-
-    func testInitialExpandedIdsMultipleOpensAllNonDrafts() {
-        let ids = MessageExpandPolicy.initialExpandedIds(
-            policy: .multiple,
-            nonDraftIds: ["m1", "m2", "m3"],
-            lastNonDraftId: "m3")
-        XCTAssertEqual(ids, ["m1", "m2", "m3"])
-    }
-
-    func testInitialExpandedIdsMultipleEmptyThread() {
-        let ids = MessageExpandPolicy.initialExpandedIds(
-            policy: .multiple,
-            nonDraftIds: [],
-            lastNonDraftId: nil)
-        XCTAssertEqual(ids, [])
+    func testInitialExpansionHydratesOnlyNewestSentMessage() {
+        XCTAssertEqual(MessageExpandPolicy.initialExpandedIds(lastNonDraftId: "latest"), ["latest"])
+        XCTAssertEqual(MessageExpandPolicy.initialExpandedIds(lastNonDraftId: nil), [])
     }
 }

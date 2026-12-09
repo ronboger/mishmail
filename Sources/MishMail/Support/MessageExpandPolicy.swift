@@ -3,9 +3,8 @@ import Foundation
 /// How many message cards may keep a live body open at once.
 ///
 /// The normal reading pane is single-active so HTML-heavy threads do not
-/// accumulate WKWebViews. Side-by-side compose opens every sent card so the
-/// draft can reference the full conversation (quoted trails still collapse
-/// behind each card's "…" pill).
+/// accumulate WKWebViews. Side-by-side compose allows opening additional reference
+/// messages without closing the current one.
 enum MessageExpandPolicy: Equatable {
     /// At most one sent card expanded (default reading pane).
     case single
@@ -37,19 +36,8 @@ enum MessageExpandPolicy: Equatable {
         }
     }
 
-    /// Default open set when a conversation first paints.
-    /// - single: newest sent message only
-    /// - multiple: every non-draft message id (drafts use `DraftMessageCard`)
-    static func initialExpandedIds(
-        policy: MessageExpandPolicy,
-        nonDraftIds: [String],
-        lastNonDraftId: String?
-    ) -> Set<String> {
-        switch policy {
-        case .single:
-            return lastNonDraftId.map { [$0] } ?? []
-        case .multiple:
-            return Set(nonDraftIds)
-        }
+    /// Opening either presentation hydrates only the latest sent message.
+    static func initialExpandedIds(lastNonDraftId: String?) -> Set<String> {
+        lastNonDraftId.map { [$0] } ?? []
     }
 }

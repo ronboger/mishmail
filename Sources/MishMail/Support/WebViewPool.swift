@@ -8,10 +8,6 @@ final class PassthroughWebView: WKWebView {
     /// view's `userContentController`. `removeScriptMessageHandler` raises if
     /// the name is absent, so we only remove when we know we added it.
     var hasHeightMessageHandler = false
-    /// Set when this view was stolen from a pre-render slot and still holds
-    /// another message's painted DOM (blank load is async). Callers must keep
-    /// it at alpha 0 until its own first navigation commits.
-    var hasForeignContent = false
 
     /// Overriding `scrollWheel` flips this class property to `false`, and one
     /// incompatible descendant makes AppKit disable responsive (asynchronous)
@@ -81,6 +77,9 @@ enum HTMLWebViewPool {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true)
         config.userContentController.addUserScript(contrast)
+        config.userContentController.addUserScript(WKUserScript(
+            source: HTMLBodyLayout.installLayoutAndMeasureJS,
+            injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         return config
     }
 
@@ -110,10 +109,8 @@ enum HTMLWebViewPool {
     /// and re-parks as a free slot (net parked count unchanged — the caller
     /// gets a fresh view rather than one mid-wipe).
     ///
-    /// Free-list views are flagged `hasForeignContent` from clearForReuse:
-    /// the blank load is async and may not have committed yet, so the
-    /// previous document could still be the live DOM. Attachers keep flagged
-    /// views hidden until own paint.
+    /// The blank load is asynchronous. The reading pane keeps each view
+    /// hidden until its own document has navigated and reported its size.
     static func dequeue() -> PassthroughWebView {
         lock.lock()
         let acquire = ledger.acquireForDequeue()
@@ -250,15 +247,6 @@ enum HTMLWebViewPool {
     /// before (a dequeued view's first load must not race the deletion);
     /// callers dropping the view pass nil.
     private static func clearForReuse(_ webView: WKWebView, completion: (() -> Void)? = nil) {
-        // Flag FIRST: the blank load and data-store removal below are async,
-        // and their completion can run (and re-park the view) on the main
-        // queue before this function returns on another thread. Until the
-        // blank load commits, the previous document is still the live DOM —
-        // attachers hide flagged views until their own content paints;
-        // cleared in attach()/swap().
-        if let view = webView as? PassthroughWebView {
-            view.hasForeignContent = true
-        }
         webView.stopLoading()
         webView.navigationDelegate = nil
         // A pooled view must never stay parented to a live container —

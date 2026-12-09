@@ -59,6 +59,7 @@ struct ThreadDetailView: View {
     var focusMode: Bool = false
     /// Left column of side-by-side compose (⇧⌘↩): back control exits split,
     /// and prev/next hide (selection is decoupled from this conversation).
+    var inlineDockVisible: Bool
     var splitMode: Bool = false
     let onBack: () -> Void
     let onReply: (Message) -> Void
@@ -94,6 +95,7 @@ struct ThreadDetailView: View {
     @State private var summarySourceFingerprint = ""
     private var summarizing: Bool { summaryRequestId != nil }
     @State private var summaryError: String?
+    @State private var showingSummary = false
     @AppStorage(ThreadSummaryPolicy.autoSummarizeKey) private var autoSummarizeLocal = false
     /// Completed summaries are cached locally and carry their source fingerprint.
     @State private var persistedSummary: ThreadSummaryRow?
@@ -117,13 +119,12 @@ struct ThreadDetailView: View {
     @State private var attachmentRecoverAttempted: Set<String> = []
     /// Open message cards (live HTML body renderers). The reading pane keeps
     /// this to one id (`MessageExpandPolicy.single`); side-by-side compose
-    /// opens every sent card so the draft can reference the full thread.
+    /// also allows readers to open older cards on demand.
     @State private var expandedMessageIds: Set<String> = []
     /// Reading position to restore when inline compose closes.
     @State private var inlineScrollRestore: InlineScrollRestore = .unset
-    @State private var inlineScrollTargetId: String?
-    @State private var lastPinnedTargetHeight: CGFloat = 0
     @State private var autoPinInlineScroll = false
+    @State private var settledPinRequest: UUID?
     @State private var pinnedComposeRequestId: UUID?
     @State private var scrollWrite: UUID?
     @State private var pinnedScrollOffsetY: CGFloat?
@@ -156,6 +157,7 @@ struct ThreadDetailView: View {
          compactMode: Bool,
          focusMode: Bool = false,
          splitMode: Bool = false,
+         inlineDockVisible: Bool = false,
          initialPayload: ThreadDetailPayload? = nil,
          toolbarModel: ThreadToolbarModel,
          onBack: @escaping () -> Void,
@@ -165,12 +167,15 @@ struct ThreadDetailView: View {
         self.compactMode = compactMode
         self.focusMode = focusMode
         self.splitMode = splitMode
+        self.inlineDockVisible = inlineDockVisible
         self.onBack = onBack
         self.onReply = onReply
         guard let initialPayload else { return }
         _messages = State(initialValue: initialPayload.messages)
-        _messageRoles = State(
-            initialValue: ThreadMessageRoles(messages: initialPayload.messages))
+        let roles = ThreadMessageRoles(messages: initialPayload.messages)
+        _messageRoles = State(initialValue: roles)
+        _expandedMessageIds = State(initialValue: MessageExpandPolicy.initialExpandedIds(
+            lastNonDraftId: roles.lastNonDraftId))
         _summaryFingerprint = State(initialValue: ThreadSummaryPolicy.fingerprint(
             subject: thread.subject, messages: initialPayload.messages))
         _summaryEligible = State(initialValue: ThreadSummaryPolicy.isWorthSummarizing(initialPayload.messages))
@@ -190,6 +195,12 @@ struct ThreadDetailView: View {
     }
 
     var body: some View {
+        GeometryReader { viewport in
+            conversation(viewportHeight: viewport.size.height)
+        }
+    }
+
+    private func conversation(viewportHeight: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Message cards are cheap while collapsed and only expanded cards
@@ -204,8 +215,22 @@ struct ThreadDetailView: View {
                         .id(ComposePlacement.threadTopScrollId)
 
                     threadMetaRow
-
-                    summarySection
+                        .task(id: summaryFingerprint) {
+                            if summarySourceFingerprint != summaryFingerprint {
+                                cancelSummary()
+                                aiSummary = nil
+                                summaryError = nil
+                            }
+                            await loadPersistedSummary()
+                            guard !Task.isCancelled, !summarizing,
+                                  let resolved = LLMTaskRunner.resolve(.summaries),
+                                  ThreadSummaryPolicy.shouldAutoSummarize(
+                                    messages: messages, config: resolved.config, model: resolved.model,
+                                    enabled: autoSummarizeLocal),
+                                  persistedSummary.map({ !ThreadSummaryPolicy.isCurrent($0, fingerprint: summaryFingerprint) }) ?? true
+                            else { return }
+                            summarizeThread(quiet: true)
+                        }
 
                     // Slim cue for long threads only: on short threads the draft
                     // card is already in the first viewport, so a second orange
@@ -265,12 +290,11 @@ struct ThreadDetailView: View {
                                     onNeedBody: { loadBodyIfNeeded(id: message.id) })
                                     .padding(.horizontal)
                                     .id(message.id)
-                                    .background { pinnedHeightReader(id: message.id, proxy: proxy) }
                             }
                         } else {
                             messageCard(for: message,
-                                        lastNonDraftId: messageRoles.lastNonDraftId)
-                                .background { pinnedHeightReader(id: message.id, proxy: proxy) }
+                                        lastNonDraftId: messageRoles.lastNonDraftId,
+                                        viewportHeight: viewportHeight, proxy: proxy)
                         }
                     }
 
@@ -296,7 +320,6 @@ struct ThreadDetailView: View {
                 cidPrepByMessageId = [:]
                 cidResolveAttempted = []
                 loadRemoteImagesForThread = false
-                expandedMessageIds = []
                 neighborPrerenderArmed = false
                 unsubscribeTarget = nil
                 blockTarget = nil
@@ -386,7 +409,6 @@ struct ThreadDetailView: View {
                 guard autoPinInlineScroll else { return }
                 guard newId != pinnedComposeRequestId else { return }
                 pinnedComposeRequestId = newId
-                lastPinnedTargetHeight = 0
                 scrollInlineComposeTarget(proxy, releaseTopPin: false)
             }
             .onChange(of: autoPinInlineScroll) { _, armed in
@@ -524,7 +546,7 @@ struct ThreadDetailView: View {
 
     /// Split out of `body`: the full MessageCard initializer inside the
     /// thread ForEach is too much for the type checker in one expression.
-    private func messageCard(for message: Message, lastNonDraftId: String?) -> some View {
+    private func messageCard(for message: Message, lastNonDraftId: String?, viewportHeight: CGFloat, proxy: ScrollViewProxy) -> some View {
         MessageCard(message: message,
                     isLast: message.id == lastNonDraftId,
                     attachments: attachmentsByMessageId[message.id] ?? [],
@@ -539,33 +561,31 @@ struct ThreadDetailView: View {
                         blockTarget = BlockTarget(email: email, thread: nil)
                     },
                     onNeedBody: { loadBodyIfNeeded(id: message.id) },
-                    onBodySettled: { armNeighborPrerenderIfNeeded() },
+                    onBodySettled: {
+                        armNeighborPrerenderIfNeeded()
+                        guard inlineComposeActive, autoPinInlineScroll,
+                              let request = store.composeRequest, settledPinRequest != request.id,
+                              ComposePlacement.scrollTargetId(replyTo: request.replyTo, messages: messages) == message.id
+                        else { return }
+                        settledPinRequest = request.id
+                        scrollInlineComposeTarget(proxy, releaseTopPin: false)
+                    },
                     onUnsubscribe: { unsubscribeTarget = message },
                     onNeedUnsubscribeHeaders: {
                         Task { await refreshUnsubscribeHeaders(message) }
                     })
             .padding(.horizontal)
             .id(message.id)
-    }
-
-    /// Only the inline reply's target needs height updates as its HTML settles.
-    @ViewBuilder
-    private func pinnedHeightReader(id: String, proxy: ScrollViewProxy) -> some View {
-        if autoPinInlineScroll, inlineScrollTargetId == id, inlineComposeActive {
-            Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                guard autoPinInlineScroll, inlineScrollTargetId == id, inlineComposeActive else { return }
-                if height > lastPinnedTargetHeight + 8 {
-                    lastPinnedTargetHeight = height
-                    scrollInlineComposeTarget(proxy, releaseTopPin: false)
-                } else if lastPinnedTargetHeight == 0 {
-                    lastPinnedTargetHeight = height
-                }
-            }
-        }
+            // Reserve scroll range outside the last card. Short mail keeps its
+            // natural size and the top anchor remains reachable after paint.
+            .frame(minHeight: messages.count > 1 && messages.last?.id == message.id
+                && message.bodyHTML?.isEmpty == false && expandedMessageIds.contains(message.id)
+                && !inlineComposeActive ? viewportHeight : nil,
+                   alignment: .top)
     }
 
     private var inlineComposeActive: Bool {
-        guard let req = store.composeRequest,
+        guard inlineDockVisible, let req = store.composeRequest,
               req.presentation == .inline,
               !store.composeMinimized,
               req.boundThreadId == thread.id else { return false }
@@ -604,19 +624,12 @@ struct ThreadDetailView: View {
         autoPinInlineScroll = true
         pinnedComposeRequestId = requestID
         pinnedScrollOffsetY = nil
-        lastPinnedTargetHeight = 0
         scrollInlineComposeTarget(proxy, releaseTopPin: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            guard inlineComposeActive, autoPinInlineScroll, pinnedComposeRequestId == requestID else { return }
-            scrollInlineComposeTarget(proxy, releaseTopPin: false)
-        }
     }
 
     private func endInlineComposeScroll(proxy: ScrollViewProxy) {
         let restore = inlineScrollRestore
         inlineScrollRestore = .unset
-        inlineScrollTargetId = nil
-        lastPinnedTargetHeight = 0
         autoPinInlineScroll = false
         pinnedComposeRequestId = nil
         pinnedScrollOffsetY = nil
@@ -653,10 +666,6 @@ struct ThreadDetailView: View {
             replyTo: store.composeRequest?.replyTo,
             messages: messages)
         guard let target else { return }
-        if target != inlineScrollTargetId {
-            inlineScrollTargetId = target
-            lastPinnedTargetHeight = 0
-        }
         let write = UUID()
         scrollWrite = write
         var t = Transaction()
@@ -697,7 +706,6 @@ struct ThreadDetailView: View {
             let wasEmpty = messages.isEmpty
             // Capture before merge so "new" means arrived-this-refresh, not
             // "user collapsed" (which would re-open on every sync).
-            let priorIds = Set(messages.map(\.id))
             let merged = ThreadRefresh.merge(
                 current: messages, fresh: load.payload.messages)
             attachmentsByMessageId = load.payload.attachmentsByMessageId
@@ -716,9 +724,7 @@ struct ThreadDetailView: View {
             // Cheap display comparison: a full `!=` walked every hydrated
             // body (multi-MB HTML) on the main actor per sync refresh.
             guard !ThreadRefresh.isDisplayEquivalent(merged, messages) else { return }
-            withAnimation(PMMotion.interactive) {
-                messages = merged
-            }
+            messages = merged
             backfillUnsubscribeHeaders()
             if wasEmpty {
                 bodyLoadAttempted.formUnion(
@@ -733,16 +739,6 @@ struct ThreadDetailView: View {
                 // Drop ids that left the thread (send/discard renumber).
                 let live = Set(messageRoles.nonDraftIds)
                 expandedMessageIds = expandedMessageIds.intersection(live)
-                // Side-by-side: open only messages that arrived this refresh.
-                // Diff against prior message ids so a manual collapse survives
-                // background sync / draft-suppression refreshes.
-                if messageExpandPolicy == .multiple {
-                    let arrived = live.subtracting(priorIds)
-                    if !arrived.isEmpty {
-                        expandedMessageIds.formUnion(arrived)
-                        for id in arrived { loadBodyIfNeeded(id: id) }
-                    }
-                }
             }
         }
     }
@@ -762,27 +758,17 @@ struct ThreadDetailView: View {
             composingDraftIds: store.composingDraftMessageIds)
     }
 
-    /// Side-by-side opens every sent card; the reading pane stays single-active.
+    /// Split compose lets the reader expand additional cards independently.
     private var messageExpandPolicy: MessageExpandPolicy {
         splitMode ? .multiple : .single
     }
 
     /// Seed open cards for the active policy and hydrate each body.
     ///
-    /// Multiple mode always re-applies the full seed: MessageCard's last-card
-    /// `onAppear` can race and open only the newest id before this runs, which
-    /// would otherwise leave older cards collapsed in side-by-side.
     private func seedExpandedMessagesIfNeeded() {
-        let seed = MessageExpandPolicy.initialExpandedIds(
-            policy: messageExpandPolicy,
-            nonDraftIds: messageRoles.nonDraftIds,
-            lastNonDraftId: messageRoles.lastNonDraftId)
-        switch messageExpandPolicy {
-        case .multiple:
-            expandedMessageIds = seed
-        case .single:
-            guard expandedMessageIds.isEmpty else { return }
-            expandedMessageIds = seed
+        if expandedMessageIds.isEmpty {
+            expandedMessageIds = MessageExpandPolicy.initialExpandedIds(
+                lastNonDraftId: messageRoles.lastNonDraftId)
         }
         for id in expandedMessageIds {
             loadBodyIfNeeded(id: id)
@@ -942,8 +928,7 @@ struct ThreadDetailView: View {
         if inlineComposeActive {
             beginInlineComposeScroll(proxy: proxy)
         }
-        // Open the policy's default card set (newest only, or every sent card
-        // in side-by-side) and hydrate bodies + CID/attachment recovery.
+        // Hydrate the open cards and recover their inline images and attachments.
         seedExpandedMessagesIfNeeded()
         for id in expandedMessageIds {
             recoverAttachmentsIfNeeded(id: id)
@@ -1064,8 +1049,10 @@ struct ThreadDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Label this thread (\(store.keyBindings.key(for: .label)))")
+                summarySection
                 Spacer(minLength: 0)
             }
+            .frame(minHeight: 22 * fontScale)
             .padding(.horizontal)
         }
     }
@@ -1093,91 +1080,56 @@ struct ThreadDetailView: View {
     /// new mail arrives, with a freshness cue and a refresh action.
     @ViewBuilder
     private var summarySection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if summaryEligible || persistedSummary != nil || aiSummary != nil {
-                if let text = aiSummary ?? persistedSummary?.summary {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 11 * fontScale))
-                                .foregroundStyle(.tint)
-                            Text(text)
-                                .font(.system(size: 12.5 * fontScale))
+        Group {
+            if summaryEligible || persistedSummary != nil || aiSummary != nil || summaryError != nil {
+                Button {
+                    showingSummary = true
+                    if aiSummary == nil, persistedSummary == nil, summaryError == nil, !summarizing {
+                        summarizeThread()
+                    }
+                } label: {
+                    Label {
+                        Text(summarizing ? "Summarizing…" :
+                            (aiSummary != nil || persistedSummary != nil || summaryError != nil
+                             ? "View summary" : "Summarize with AI"))
+                            .lineLimit(1)
+                    } icon: {
+                        Image(systemName: "sparkles")
+                    }
+                }
+                .font(.system(size: 12 * fontScale))
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("thread.summarize")
+                .popover(isPresented: $showingSummary) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ScrollView {
+                            Text(aiSummary ?? persistedSummary?.summary
+                                 ?? (summarizing ? "Summarizing…" : "Thread summary"))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        HStack(spacing: 8) {
-                            if summarizing {
-                                ProgressView().controlSize(.mini)
-                                Text("Summarizing…")
-                            } else if let row = persistedSummary, aiSummary == nil {
-                                Text(summaryFreshnessLabel(row))
-                            } else {
-                                Text("Thread summary")
+                        .accessibilityIdentifier("thread.summary")
+                        if let error = summaryError { Text(error).font(.caption) }
+                        HStack {
+                            if let row = persistedSummary {
+                                Text(summaryFreshnessLabel(row)).font(.caption)
                             }
-                            Spacer(minLength: 8)
+                            Spacer()
                             if summarizing {
                                 Button("Stop") { cancelSummary() }
-                                    .buttonStyle(.plain)
                             } else {
                                 Button("Refresh") { summarizeThread() }
-                                    .buttonStyle(.plain)
-                                    .help("Update the summary and next action from the current conversation")
                                     .accessibilityIdentifier("thread.summaryRefresh")
                             }
                         }
-                        .font(.system(size: 10.5 * fontScale))
-                        .foregroundStyle(.secondary)
                     }
-                    .padding(10)
-                    .background(Color.notionAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: PMRadius.md))
-                    .accessibilityIdentifier("thread.summary")
-                } else {
-                    HStack(spacing: 8) {
-                    Button { summarizeThread() } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: summarizing ? "hourglass" : "sparkles")
-                            Text(summarizing ? "Summarizing…" : "Summarize with AI")
-                        }
-                        .font(.system(size: 11 * fontScale))
-                        .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(summarizing)
-                    .help("Generate an AI TL;DR of this thread")
-                    .accessibilityIdentifier("thread.summarize")
-                    if summarizing {
-                        Button("Stop") { cancelSummary() }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11 * fontScale))
-                            .foregroundStyle(.secondary)
-                    }
-                    }
-                }
-                if let summaryError {
-                    Text(summaryError)
-                        .font(.system(size: 11 * fontScale))
-                        .foregroundStyle(.secondary)
+                    .padding()
+                    .frame(width: 380, height: 220)
                 }
             }
         }
-        .padding(.horizontal)
-        .task(id: summaryFingerprint) {
-            if summarySourceFingerprint != summaryFingerprint {
-                cancelSummary()
-                aiSummary = nil
-                summaryError = nil
-            }
-            await loadPersistedSummary()
-            guard !Task.isCancelled, !summarizing,
-                  let resolved = LLMTaskRunner.resolve(.summaries),
-                  ThreadSummaryPolicy.shouldAutoSummarize(
-                    messages: messages, config: resolved.config, model: resolved.model,
-                    enabled: autoSummarizeLocal),
-                  persistedSummary.map({ !ThreadSummaryPolicy.isCurrent($0, fingerprint: summaryFingerprint) }) ?? true
-            else { return }
-            summarizeThread(quiet: true)
-        }
+
     }
 
     private func summaryFreshnessLabel(_ row: ThreadSummaryRow) -> String {
@@ -1910,15 +1862,7 @@ struct MessageCard: View {
                             fontScale: fontScale,
                             height: $htmlHeight,
                             onSettled: onBodySettled)
-                            .frame(height: htmlHeight)
-                            .onAppear {
-                                if let cached = HTMLBodyHeightCacheStore.height(
-                                    contentID: bodyContentID,
-                                    fontScale: fontScale,
-                                    width: nil) {
-                                    htmlHeight = cached
-                                }
-                            }
+
                     }
                 } else if !message.bodyText.isEmpty {
                     // Collapsed plain-text heads are handled above; this branch
@@ -1929,12 +1873,6 @@ struct MessageCard: View {
                     // Same pill as the compose card: the trail is one click
                     // away, and one more click tucks it back.
                     Button {
-                        // Collapsing shrinks the content, and a reloaded web
-                        // view can't measure below its current frame — drop
-                        // back to the default height and let it grow to fit.
-                        // Expanding only grows, so the height stays put until
-                        // the new load reports in (no visible snap).
-                        if showQuoted { htmlHeight = 120 }
                         // Showing the full trail is itself an explicit request
                         // to load it. Keep the authored head visible instead of
                         // replacing it with another confirmation placeholder.
@@ -1943,7 +1881,7 @@ struct MessageCard: View {
                                byteCount: htmlBytes) {
                             approvedOversizedHTML = true
                         }
-                        withAnimation { showQuoted.toggle() }
+                        showQuoted.toggle()
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 13 * fontScale, weight: .bold))
@@ -2688,30 +2626,42 @@ struct HTMLBodyView: NSViewRepresentable {
     /// never a slide; keep well under 100ms.
     private static let swapFadeDuration: TimeInterval = 0.08
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        let key = HTMLBodyLoadKey(contentID: contentID, allowRemoteImages: allowRemoteImages,
+                                  fontScale: fontScale)
+        let coordinator = context.coordinator
+        if coordinator.loadedKey == key, let measured = coordinator.measuredSize,
+           abs(measured.width - width) <= 1 {
+            return CGSize(width: width, height: measured.height)
+        }
+        if coordinator.current != nil, coordinator.loadedKey != key || coordinator.replacingVisibleBody {
+            return CGSize(width: width, height: height)
+        }
+        let cached = HTMLBodyHeightCacheStore.height(for: key, width: width)
+        return CGSize(width: width, height: cached ?? height)
+    }
+
+    private final class BodyContainer: NSView {
+        var didResize: (() -> Void)?
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            didResize?()
+        }
+    }
+
     func makeNSView(context: Context) -> NSView {
-        let container = NSView(frame: .zero)
+        let container = BodyContainer(frame: .zero)
+        container.didResize = { [weak coordinator = context.coordinator] in
+            coordinator?.revealWhenSized()
+        }
         container.wantsLayer = true
         context.coordinator.container = container
-        context.coordinator.contentID = contentID
         context.coordinator.onSettled = onSettled
 
         let heightBinding = _height
         context.coordinator.setHeight = { heightBinding.wrappedValue = $0 }
-        // Cached height keeps the card frame stable before the first paint.
-        // Applied async (SwiftUI forbids state writes mid-update) and only if
-        // no real measurement landed first — a fast paint must not be
-        // overwritten by a stale placeholder.
-        if let cached = HTMLBodyHeightCacheStore.height(
-            contentID: contentID, fontScale: fontScale, width: nil) {
-            let expectedContentID = contentID
-            DispatchQueue.main.async { [weak coordinator = context.coordinator] in
-                guard let coordinator,
-                      coordinator.contentID == expectedContentID,
-                      coordinator.heightUpdateCount == 0 else { return }
-                heightBinding.wrappedValue = cached
-            }
-        }
-
         let key = HTMLBodyLoadKey(
             contentID: contentID,
             allowRemoteImages: allowRemoteImages,
@@ -2720,17 +2670,18 @@ struct HTMLBodyView: NSViewRepresentable {
 
         if let ready = HTMLWebViewPool.claimPrerendered(for: key) {
             context.coordinator.attach(
-                ready, in: container, alreadyPainted: true, fade: false)
+                ready, in: container)
             context.coordinator.beginRender(
                 byteCount: html.utf8.count,
                 variant: contentID.hasSuffix(":authored") ? "authored" : "full",
                 prerenderHit: true)
+            context.coordinator.revealWhenSized()
             context.coordinator.acceptsHeightReports = true
             context.coordinator.installLayoutAndMeasure(ready)
         } else {
             let webView = HTMLWebViewPool.dequeue()
             context.coordinator.attach(
-                webView, in: container, alreadyPainted: false, fade: false)
+                webView, in: container)
             context.coordinator.beginRender(
                 byteCount: html.utf8.count,
                 variant: contentID.hasSuffix(":authored") ? "authored" : "full",
@@ -2746,7 +2697,6 @@ struct HTMLBodyView: NSViewRepresentable {
 
     func updateNSView(_ container: NSView, context: Context) {
         context.coordinator.container = container
-        context.coordinator.contentID = contentID
         context.coordinator.onSettled = onSettled
         // Refresh the binding callback even when the document identity did not
         // change. Capture the Binding only — capturing `self` retains `html`.
@@ -2758,22 +2708,6 @@ struct HTMLBodyView: NSViewRepresentable {
             allowRemoteImages: allowRemoteImages,
             fontScale: fontScale)
         guard context.coordinator.loadedKey != key else { return }
-
-        // Applied async like makeNSView's placeholder: updateNSView runs
-        // inside SwiftUI's update pass, where a synchronous binding write is
-        // undefined behavior. Guarded so a measurement that lands first wins.
-        let layoutWidth = container.bounds.width
-        if let cached = HTMLBodyHeightCacheStore.height(
-            contentID: contentID, fontScale: fontScale,
-            width: layoutWidth > 0 ? layoutWidth : nil) {
-            let expectedContentID = contentID
-            DispatchQueue.main.async { [weak coordinator = context.coordinator] in
-                guard let coordinator,
-                      coordinator.contentID == expectedContentID,
-                      coordinator.heightUpdateCount == 0 else { return }
-                heightBinding.wrappedValue = cached
-            }
-        }
 
         context.coordinator.loadedKey = key
         context.coordinator.beginRender(
@@ -2807,20 +2741,20 @@ struct HTMLBodyView: NSViewRepresentable {
         var loadedKey: HTMLBodyLoadKey?
         var setHeight: ((CGFloat) -> Void)?
         var onSettled: (() -> Void)?
-        var contentID: String = ""
         weak var container: NSView?
         private(set) var current: PassthroughWebView?
         private var incoming: PassthroughWebView?
         private var loadToken = UUID()
         private var heightStability = HTMLHeightStability()
-        /// Read by the makeNSView cached-height fallback: a stale cached
-        /// placeholder must never overwrite a real measurement.
-        private(set) var heightUpdateCount = 0
+        private var heightUpdateCount = 0
         private var renderInterval: PerfMetrics.Interval?
         private var renderTimeout: DispatchWorkItem?
         var acceptsHeightReports = false
         private var navigationGate = HTMLNavigationIdentityGate()
         private var pendingReveal = false
+        private var prerenderHit = false
+        var replacingVisibleBody: Bool { incoming != nil && current != nil }
+        private(set) var measuredSize: CGSize?
         private var settledNotified = false
         /// Bumped on every swap/dismantle so an in-flight fade completion
         /// from a superseded swap cannot recycle views or promote `current`.
@@ -2828,28 +2762,18 @@ struct HTMLBodyView: NSViewRepresentable {
         /// Bumped per `loadDocument` / dismantle so an off-main assembly that
         /// finishes after the card moved on never navigates a reused view.
         private var assembleGeneration = 0
-        /// Generation of an off-main assembly that has not navigated yet.
-        /// The render timeout must not reveal a pooled view while its
-        /// document is still being built: that view may hold foreign DOM.
-        private var pendingAssemblyGeneration: Int?
-
-        func attach(_ webView: PassthroughWebView, in container: NSView,
-                    alreadyPainted: Bool, fade: Bool) {
+        func attach(_ webView: PassthroughWebView, in container: NSView) {
             webView.navigationDelegate = self
             webView.installHeightHandler(self)
             webView.setValue(false, forKey: "drawsBackground")
             webView.frame = container.bounds
             webView.autoresizingMask = [.width, .height]
-            // Stolen pre-renders still paint foreign DOM until their own load
-            // commits — never show them at alpha 1. Free-list / new views are
-            // blank and may appear immediately (no slower path regression).
-            let hideUntilOwnPaint = !alreadyPainted
-                && (webView.hasForeignContent || (fade && current != nil))
-            webView.alphaValue = hideUntilOwnPaint ? 0 : 1
-            webView.hasForeignContent = false
+            // A prerender can have a different width too. Reveal only when
+            // SwiftUI has applied this document's actual measured height.
+            webView.alphaValue = 0
             container.addSubview(webView)
             current = webView
-            pendingReveal = !alreadyPainted
+            pendingReveal = true
         }
 
         /// Keep outgoing content visible until `next` is painted (or already is).
@@ -2895,15 +2819,14 @@ struct HTMLBodyView: NSViewRepresentable {
             // Stay invisible until first paint so the outgoing body never blanks.
             // Also covers stolen pre-renders still holding foreign DOM.
             next.alphaValue = 0
-            next.hasForeignContent = false
             container.addSubview(next, positioned: .above, relativeTo: current)
             pendingReveal = true
             settledNotified = false
 
             if alreadyPainted {
+                revealWhenSized()
                 acceptsHeightReports = true
                 installLayoutAndMeasure(next)
-                revealIncoming(animated: true)
             } else {
                 loadDocument(
                     html: html, preassembled: preassembled,
@@ -2918,31 +2841,20 @@ struct HTMLBodyView: NSViewRepresentable {
             acceptsHeightReports = false
             navigationGate.reset()
             heightStability.reset()
-            heightUpdateCount = 0
             settledNotified = false
+            heightUpdateCount = 0
+            self.prerenderHit = prerenderHit
+            measuredSize = nil
             renderInterval = PerfMetrics.begin(
                 .openHTML,
                 meta: "bytes=\(byteCount) variant=\(variant) prerender=\(prerenderHit ? 1 : 0)")
 
-            // ResizeObserver normally produces a confirming height quickly.
-            // End diagnostics even for malformed documents that never settle.
-            // Views stay hidden until their first height report (pooled views
-            // may hold a stale DOM until the blank load commits), so also
-            // reveal here: a document that never reports must not stay
-            // invisible past the timeout.
-            armRenderTimeout()
         }
 
         private func armRenderTimeout() {
+            renderTimeout?.cancel()
             let timeout = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                // Assembly still running off-main for this render: wait for
-                // it instead of revealing a view that has not navigated yet.
-                if let pending = self.pendingAssemblyGeneration,
-                   pending == self.assembleGeneration {
-                    self.armRenderTimeout()
-                    return
-                }
                 self.revealIncoming(animated: false)
                 self.finishRender(reason: "timeout")
             }
@@ -2975,7 +2887,6 @@ struct HTMLBodyView: NSViewRepresentable {
             // this card is a lookup. The view stays hidden until its first
             // height report, so the extra hop shows no blank frame.
             let generation = assembleGeneration
-            pendingAssemblyGeneration = generation
             let docs = documents
             Task { @MainActor [weak self, weak webView] in
                 let document = await Task.detached(priority: .userInitiated) {
@@ -2987,9 +2898,6 @@ struct HTMLBodyView: NSViewRepresentable {
                     return HTMLBodyDocument.assemble(
                         html: html, cspMeta: csp, styleCSS: css)
                 }.value
-                if self?.pendingAssemblyGeneration == generation {
-                    self?.pendingAssemblyGeneration = nil
-                }
                 guard let self, let webView,
                       self.assembleGeneration == generation,
                       webView === self.incoming || webView === self.current
@@ -3070,6 +2978,12 @@ struct HTMLBodyView: NSViewRepresentable {
             container = nil
         }
 
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            guard navigationGate.accepts(navigation), webView === (incoming ?? current) else { return }
+            acceptsHeightReports = true
+            armRenderTimeout()
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard navigationGate.accepts(navigation) else { return }
             // Only the active incoming (or sole current) navigation counts.
@@ -3078,35 +2992,35 @@ struct HTMLBodyView: NSViewRepresentable {
             // Primary contrast pass runs as WKUserScript at document-end
             // (WebViewPool) for every navigation, including recycled views.
             acceptsHeightReports = true
-            installLayoutAndMeasure(webView)
+            if measuredSize == nil { installLayoutAndMeasure(webView) }
         }
 
         func installLayoutAndMeasure(_ webView: WKWebView) {
+            // Start the fallback only once this view owns the navigated document.
+            armRenderTimeout()
+            let generation = swapGeneration
             webView.evaluateJavaScript(HTMLBodyLayout.installLayoutAndMeasureJS) { [weak self] result, _ in
-                self?.applyMeasuredHeight(result, from: webView)
+                guard let self, self.swapGeneration == generation else { return }
+                self.applyMeasuredHeight(result, from: webView)
             }
         }
 
         private func applyMeasuredHeight(_ result: Any?, from webView: WKWebView? = nil) {
             guard acceptsHeightReports else { return }
-            // During a double-buffered swap the coordinator's contentID is
+            // During a double-buffered swap the coordinator's load key is
             // already the incoming document's, so only the incoming view may
             // publish or cache heights — the outgoing view's ResizeObserver
             // would poison the new card's frame and height cache.
-            if incoming != nil, webView !== incoming { return }
-            let rawHeight: CGFloat?
-            if let h = result as? CGFloat {
-                rawHeight = h
-            } else if let n = result as? NSNumber {
-                rawHeight = CGFloat(truncating: n)
-            } else if let d = result as? Double {
-                rawHeight = CGFloat(d)
-            } else if let i = result as? Int {
-                rawHeight = CGFloat(i)
-            } else {
-                rawHeight = nil
+            guard let webView, webView === (incoming ?? current), webView.bounds.width > 0 else { return }
+            // WebKit sends asynchronously. A queued report for the old column
+            // width must never become the cached height for the new one.
+            guard let report = result as? [String: NSNumber],
+                  let h = report["height"], let w = report["width"],
+                  h.doubleValue > 0, abs(w.doubleValue - webView.bounds.width) <= 1 else { return }
+            let rawHeight = CGFloat(truncating: h)
+            if let previous = measuredSize, abs(previous.width - w.doubleValue) > 1 {
+                heightStability.reset()
             }
-            guard let rawHeight, rawHeight > 0 else { return }
 
             // Floor + hard ceiling (mirrors JS). Pathological markup or a
             // residual measure↔frame feedback loop must not grow the card
@@ -3114,26 +3028,42 @@ struct HTMLBodyView: NSViewRepresentable {
             let height = HTMLBodyLayout.clampContentHeight(rawHeight)
             let wasLatched = heightStability.latchedHeight != nil
             let observation = heightStability.observe(height)
+            measuredSize = CGSize(width: webView.bounds.width, height: observation.height)
             if observation.shouldPublish {
                 heightUpdateCount += 1
                 let published = observation.height
-                let measuredView = webView ?? incoming ?? current
-                let measuredWidth = measuredView?.frame.width ?? 0
-                if !contentID.isEmpty, let key = loadedKey, measuredWidth > 0 {
-                    HTMLBodyHeightCacheStore.store(
-                        published, contentID: contentID,
-                        fontScale: key.fontScale, width: measuredWidth)
+                let generation = swapGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.swapGeneration == generation else { return }
+                    self.setHeight?(published)
                 }
-                DispatchQueue.main.async { [weak self] in self?.setHeight?(published) }
             }
-            if pendingReveal, webView === incoming || (incoming == nil && webView === current) {
-                // First positive height is enough to reveal; stability can follow.
-                revealIncoming(animated: current != nil && incoming != nil)
+            if observation.isStable, let key = loadedKey {
+                HTMLBodyHeightCacheStore.store(observation.height, for: key, width: webView.bounds.width)
             }
-            if observation.isStable {
+            revealWhenSized()
+            if observation.isStable, !pendingReveal {
                 let latchedNow = heightStability.latchedHeight != nil
                 finishRender(reason: !wasLatched && latchedNow
                              ? "oscillation-latched" : "stable")
+                notifySettledIfNeeded()
+            }
+        }
+
+        func revealWhenSized() {
+            guard pendingReveal, let container else { return }
+            if prerenderHit, measuredSize == nil, let key = loadedKey,
+               let cached = HTMLBodyHeightCacheStore.height(for: key, width: container.bounds.width),
+               abs(container.bounds.height - cached) <= 1 {
+                revealIncoming(animated: false)
+                return
+            }
+            guard let measuredSize,
+                  abs(container.bounds.width - measuredSize.width) <= 1,
+                  abs(container.bounds.height - measuredSize.height) <= 1 else { return }
+            revealIncoming(animated: incoming != nil)
+            if heightStability.stableSamples >= heightStability.requiredStableSamples {
+                finishRender(reason: "stable")
                 notifySettledIfNeeded()
             }
         }

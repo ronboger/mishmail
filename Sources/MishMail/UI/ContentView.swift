@@ -61,8 +61,7 @@ struct ContentView: View {
     /// Last browse keyDown's auto-repeat flag — single presses open at 0 ms;
     /// held-key repeats coalesce via `DetailOpenPolicy.keyRepeatSettleNanoseconds`.
     @State private var browseKeyIsRepeat = false
-    /// Width the Ask Mish panel currently claims (0 when hidden). The compose
-    /// overlay is window-trailing, so it shifts left by this much.
+    /// Visible panel width, used by the list focus observer.
     @State private var askMishPanelWidth: CGFloat = 0
     @State private var showDefaultMailPrompt = false
     @State private var settingDefaultMail = false
@@ -104,16 +103,14 @@ struct ContentView: View {
             // Compact mode swaps list ↔ detail on whether a conversation is
             // actually OPEN — the quiet auto-highlight of the top row is a
             // selection without an open, and must keep showing the list.
-            // Ask Mish takes width from the mailbox, so the layout mode must be
-            // derived from what is left — otherwise a window that is wide
-            // enough only with the panel closed keeps a three-pane layout it
-            // can no longer fit.
             let askMishVisible = AskMishLayout.showsPanel(
                 hostWidth: proxy.size.width, enabled: store.showAskMish)
             let panelWidth = askMishVisible
                 ? AskMishLayout.panelWidth(hostWidth: proxy.size.width) : 0
+            let mailboxWidth = proxy.size.width - panelWidth
+            let compactColumns = askMishVisible && mailboxWidth < MailLayout.threePaneMinimumWidth
             let mode = MailLayout.mode(
-                width: proxy.size.width - panelWidth,
+                width: proxy.size.width,
                 readingPaneHidden: readingPaneHidden,
                 hasSelection: store.openedThreadId != nil,
                 threadFocus: store.threadFocusMode,
@@ -123,19 +120,20 @@ struct ContentView: View {
             // conversation card in an overlay instead of switching layouts.
             let peekOpen = centerPeekThreads && mode == .threadFocus
             HStack(spacing: 0) {
-                Group {
+                // A concrete host keeps the compose editor mounted when the mailbox
+                // underneath switches between its navigation and split layouts.
+                ZStack {
                     if splitComposeActive {
-                        splitComposeLayout(hostWidth: proxy.size.width - panelWidth)
+                        splitComposeLayout(hostWidth: mailboxWidth)
                     } else {
-                        mailboxLayout(peekOpen ? .list : mode)
+                        mailboxLayout(peekOpen ? .list : mode, compactColumns: compactColumns)
                             .overlay {
                                 if peekOpen { centerPeekOverlay }
                             }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Compose pins itself to this host, so the frame must exclude
-                // the panel or a floating card would sit under it.
+                // Compose follows the mailbox canvas while the inspector docks or overlays.
                 .background(
                     GeometryReader { host in
                         Color.clear.preference(
@@ -143,8 +141,22 @@ struct ContentView: View {
                             value: host.frame(in: .global))
                     }
                 )
+                .overlay(alignment: .bottomTrailing) {
+                    Group {
+                        if let request = store.composeRequest {
+                            composeChrome(request)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.spring(response: 0.3, dampingFraction: 0.8),
+                               value: store.composeRequest?.id)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.85),
+                               value: store.composeMinimized)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                               value: store.composeRequest?.presentation)
+                }
                 if askMishVisible {
-                    // Reserve the panel's width without animation: animating
+                    // Reserve the available width without animation: animating
                     // the mail column's width re-lays out every WKWebView in
                     // the open conversation each frame, which reads as a
                     // freeze. The content snaps once; only the panel slides.
@@ -160,6 +172,7 @@ struct ContentView: View {
                                 controller: store.askMishControllerCreatingIfNeeded())
                         }
                         .frame(width: panelWidth)
+                        .background(Color.notionContent)
                         .transition(.move(edge: .trailing))
                     }
                 }
@@ -223,8 +236,6 @@ struct ContentView: View {
         baseLayout
         .onPreferenceChange(ReadingPaneFrameKey.self) { frame in
             readingPaneFrame = frame
-            // Pathological short panes: float compose instead of a 0-height dock.
-            store.demoteInlineComposeIfPaneTooShort(paneHeight: frame.height)
         }
         .onPreferenceChange(ComposeHostFrameKey.self) { composeHostFrame = $0 }
         // Search lives in the sidebar (Notion Mail-style), not the toolbar.
@@ -360,27 +371,6 @@ struct ContentView: View {
 
     var body: some View {
         interactionLayer
-        // Single ComposeView host for both floating and inline so presentation
-        // flips keep editor state. Floating = bottom-trailing card; inline =
-        // bottom of the reading-pane column (leading inset skips sidebar/list).
-        .overlay(alignment: .bottomTrailing) {
-            Group {
-                if let request = store.composeRequest {
-                    composeChrome(request)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(.spring(response: 0.3, dampingFraction: 0.8),
-                       value: store.composeRequest?.id)
-            .animation(.spring(response: 0.28, dampingFraction: 0.85),
-                       value: store.composeMinimized)
-            .animation(.spring(response: 0.3, dampingFraction: 0.85),
-                       value: store.composeRequest?.presentation)
-            // Keep the card inside the mailbox column when Ask Mish is open.
-            .padding(.trailing, askMishPanelWidth)
-        }
-        .animation(.easeOut(duration: 0.2), value: store.threadFocusMode)
-        .animation(.easeOut(duration: 0.1), value: splitComposeActive)
         // Undo + notice toasts: bottom-leading. Notice is non-interactive so it
         // never covers clickable controls (draft card Continue/Discard sit
         // bottom-center/trailing); undo stays hit-testable for the Undo button.
@@ -506,6 +496,7 @@ struct ContentView: View {
             if store.searchActive {
                 SearchResultsPanel()
                     .frame(width: 600, alignment: .leading)
+                    .frame(maxHeight: 460, alignment: .top)
                     .padding(.leading, 10)
                     .padding(.top, 76)
                     // Snappy fade in place — no slide-in; this app is fast.
@@ -593,29 +584,29 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func mailboxLayout(_ mode: MailLayoutMode) -> some View {
+    private func mailboxLayout(_ mode: MailLayoutMode, compactColumns: Bool) -> some View {
         switch mode {
         case .list:
-            NavigationSplitView(columnVisibility: splitVisibility(whenHidden: .detailOnly)) {
+            NavigationSplitView(columnVisibility: compactColumns ? .constant(.detailOnly) : splitVisibility(whenHidden: .detailOnly)) {
                 Sidebar()
                     .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 400)
             } detail: {
                 listColumn
             }
         case .compactDetail:
-            NavigationSplitView(columnVisibility: splitVisibility(whenHidden: .detailOnly)) {
+            NavigationSplitView(columnVisibility: compactColumns ? .constant(.detailOnly) : splitVisibility(whenHidden: .detailOnly)) {
                 Sidebar()
                     .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 400)
             } detail: {
                 detailPane(compact: true)
             }
         case .threePane:
-            NavigationSplitView(columnVisibility: splitVisibility(whenHidden: .doubleColumn)) {
+            NavigationSplitView(columnVisibility: compactColumns ? .constant(.doubleColumn) : splitVisibility(whenHidden: .doubleColumn)) {
                 Sidebar()
                     .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 400)
             } content: {
                 listColumn
-                    .navigationSplitViewColumnWidth(min: 420, ideal: 560)
+                    .navigationSplitViewColumnWidth(min: compactColumns ? 260 : 420, ideal: compactColumns ? 310 : 560, max: compactColumns ? 360 : .infinity)
             } detail: {
                 detailPane(compact: false)
             }
@@ -677,11 +668,13 @@ struct ContentView: View {
                             compactMode: false,
                             focusMode: true,
                             splitMode: true,
+                            initialPayload: store.warmThreadDetail(threadId: thread.id),
                             toolbarModel: splitToolbarModel,
                             onBack: { store.exitSplitCompose() },
                             onReply: { msg in
                                 store.openCompose(.init(replyTo: msg))
                             })
+                            .id(thread.id)
                             .modifier(ThreadDetailToolbar(
                                 thread: thread,
                                 compactMode: false,
@@ -728,6 +721,14 @@ struct ContentView: View {
             paneHeight: readingPaneFrame.height,
             readingPaneEmpty: readingPaneIsEmpty,
             paneWidth: readingPaneFrame.width)
+        // A temporarily short pane may float the card for a layout pass.
+        // Keep the user's requested placement so it docks again when the
+        // split-view columns finish mounting.
+        var displayedRequest: MailStore.ComposeRequest {
+            var result = request
+            if request.presentation == .inline { result.presentation = presentation }
+            return result
+        }
         // Minimized always docks like floating regardless of presentation.
         let chromePresentation: ComposePresentation = minimized ? .floating : presentation
         let inline = presentation == .inline && !minimized
@@ -762,7 +763,7 @@ struct ContentView: View {
                     .frame(width: chrome.leading)
                     .allowsHitTesting(false)
             }
-            ComposeView(request: request)
+            ComposeView(request: displayedRequest)
                 .id(request.id)
                 // topLeading: an over-wide child must not center-clip under
                 // clipShape (footer fixedSize / long tokens on narrow cards).
@@ -953,6 +954,7 @@ private struct DetailPaneHost: View, Equatable {
                         thread: thread,
                         compactMode: compact,
                         focusMode: focusMode,
+                        inlineDockVisible: inlineReserve > 0,
                         initialPayload: initialPayload,
                         toolbarModel: toolbarModel,
                         onBack: onBack,
@@ -1907,16 +1909,6 @@ struct Sidebar: View {
 }
 
 
-/// Measures the panel's natural content height so the floating panel can hug
-/// its rows (instead of ScrollView greedily claiming its full max height and
-/// leaving dead space below the last row).
-private struct SearchPanelContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 /// Wide command-K-style search results panel. Floats at the window level (see
 /// ContentView) so it can be much wider than the sidebar, spilling over the
 /// message list like Notion Mail. Shows recent searches when the query is
@@ -1926,13 +1918,18 @@ private struct SearchPanelContentHeightKey: PreferenceKey {
 struct SearchResultsPanel: View {
     @Environment(MailStore.self) var store
     // Live thread matches; refreshed as the query changes.
-    @State private var threadPreview: [MailThread] = []
+    @State private var matchedThreads: [MailThread] = []
+    @State private var matchedQuery: String?
+    private var threadsPending: Bool {
+        trimmedSearch.count >= ThreadTypeahead.minimumQueryLength && matchedQuery != trimmedSearch
+    }
+    private var threadPreview: [MailThread] {
+        if trimmedSearch.isEmpty { return Array(store.threads.prefix(4)) }
+        return matchedQuery == trimmedSearch ? matchedThreads : []
+    }
     // Contact matches for the current query — @State so we filter once per
     // keystroke, not on every SwiftUI body/layout pass (was a major / jank source).
     @State private var contactPreview: [MailStore.Contact] = []
-    // Natural content height, so the panel caps+scrolls at 460 but otherwise
-    // shrinks to fit. Defaults to the cap so the first frame isn't collapsed.
-    @State private var contentHeight: CGFloat = 460
     // Debounced, off-main FTS lookup for the live preview.
     @State private var previewTask: Task<Void, Never>?
 
@@ -1942,6 +1939,15 @@ struct SearchResultsPanel: View {
         case contact(MailStore.Contact)
         case thread(MailThread)
         case recent(String)
+
+        var id: String {
+            switch self {
+            case .viewAll: return "all"
+            case .contact(let contact): return "contact/" + contact.id
+            case .thread(let thread): return "thread/" + thread.id
+            case .recent(let query): return "recent/" + query
+            }
+        }
     }
 
     private var trimmedSearch: String {
@@ -1979,52 +1985,52 @@ struct SearchResultsPanel: View {
     /// The store's raw highlight, clamped to what's actually on screen.
     private var highlight: Int { min(store.searchHighlight, max(rows.count - 1, 0)) }
 
-    var body: some View {
+    private var resultRows: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if trimmedSearch.isEmpty {
-                            recentsSection
-                        } else {
-                            viewAllResultsRow(index: 0).id(0)
-                        }
-                        if !shownContacts.isEmpty {
-                            sectionHeader("Contacts")
-                            ForEach(Array(shownContacts.enumerated()), id: \.element.id) { i, contact in
-                                contactRow(contact, index: contactsStart + i).id(contactsStart + i)
-                            }
-                        }
-                        if !threadPreview.isEmpty {
-                            sectionHeader("Threads")
-                            ForEach(Array(threadPreview.enumerated()), id: \.element.id) { i, thread in
-                                threadRow(thread, index: contactsStart + shownContacts.count + i)
-                                    .id(contactsStart + shownContacts.count + i)
-                            }
-                        }
-                        if !trimmedSearch.isEmpty, shownContacts.isEmpty, threadPreview.isEmpty {
-                            Text("No contacts or threads match")
-                                .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                                .padding(.horizontal, 12).padding(.vertical, 10)
-                        }
-                    }
-                    .padding(.vertical, 5)
-                    .background(GeometryReader { geo in
-                        Color.clear.preference(key: SearchPanelContentHeightKey.self,
-                                               value: geo.size.height)
-                    })
+            if trimmedSearch.isEmpty {
+                recentsSection
+            } else {
+                viewAllResultsRow(index: 0).id(0)
+            }
+            if !shownContacts.isEmpty {
+                sectionHeader("Contacts")
+                ForEach(Array(shownContacts.enumerated()), id: \.element.id) { i, contact in
+                    contactRow(contact, index: contactsStart + i).id(contactsStart + i)
                 }
-                // Hug the content, but cap (and scroll) at 460.
-                .frame(height: min(contentHeight, 460))
-                .onPreferenceChange(SearchPanelContentHeightKey.self) { contentHeight = $0 }
-                // Keyboard highlight: clamp over-scrolled ↓ presses back to the
-                // last row (like LabelPicker) and keep the row visible.
-                .onChange(of: store.searchHighlight) {
-                    if store.searchHighlight >= rows.count {
-                        store.searchHighlight = max(rows.count - 1, 0)
-                    }
-                    proxy.scrollTo(highlight)
+            }
+            let displayThreads = threadsPending ? matchedThreads : threadPreview
+            if !displayThreads.isEmpty {
+                sectionHeader("Threads")
+                ForEach(Array(displayThreads.enumerated()), id: \.element.id) { i, thread in
+                    threadRow(thread, index: contactsStart + shownContacts.count + i)
+                        .id(contactsStart + shownContacts.count + i)
+                        .disabled(threadsPending)
+                        .accessibilityHidden(threadsPending)
                 }
+            }
+            if !trimmedSearch.isEmpty, shownContacts.isEmpty, displayThreads.isEmpty {
+                Text(trimmedSearch.count >= ThreadTypeahead.minimumQueryLength && matchedQuery != trimmedSearch
+                         ? "Searching…" : "No contacts or threads match")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+            }
+        }
+        .padding(.vertical, 5)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ViewThatFits(in: .vertical) {
+                resultRows.fixedSize(horizontal: false, vertical: true)
+                ScrollView { resultRows }.frame(height: 460)
+            }
+            // Keyboard highlight: clamp over-scrolled ↓ presses back to the
+            // last row (like LabelPicker) and keep the row visible.
+            .onChange(of: store.searchHighlight) {
+                if store.searchHighlight >= rows.count {
+                    store.searchHighlight = max(rows.count - 1, 0)
+                }
+                proxy.scrollTo(highlight)
             }
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: PMRadius.md + 2))
@@ -2044,9 +2050,10 @@ struct SearchResultsPanel: View {
             guard !trimmedSearch.isEmpty else { return }
             contactPreview = store.contactSuggestions(for: trimmedSearch)
         }
-        // The empty-query "latest threads" must track the list (it can reload
-        // right after ✕ clears a committed search, in either observer order).
-        .onChange(of: store.threads) { if trimmedSearch.isEmpty { refreshThreadPreview() } }
+        .onChange(of: rows.map(\.id)) { old, new in
+            guard store.searchHighlight > 0, let selected = old[safe: store.searchHighlight] else { return }
+            store.searchHighlight = new.firstIndex(of: selected) ?? 0
+        }
         // Enter from the key monitor: run whatever is highlighted.
         .onChange(of: store.searchActivateToken) { activate(rows[safe: highlight]) }
     }
@@ -2124,7 +2131,10 @@ struct SearchResultsPanel: View {
     }
 
     private func threadRow(_ thread: MailThread, index: Int) -> some View {
-        Button { openThread(thread) } label: {
+        Button {
+            guard threadPreview.contains(where: { $0.id == thread.id }) else { return }
+            openThread(thread)
+        } label: {
             HStack(spacing: 9) {
                 Image(systemName: "envelope")
                     .font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 20)
@@ -2226,16 +2236,18 @@ struct SearchResultsPanel: View {
         // full panel right away — instant, straight from memory.
         if q.isEmpty {
             contactPreview = []
-            threadPreview = Array(store.threads.prefix(4))
+            matchedQuery = nil
+            matchedThreads = []
             return
         }
         // Contacts: in-memory, update immediately once per keystroke (not in
-        // `body`). Threads: debounce, then FTS off the main thread. Keep the
-        // previous thread rows until the new ones arrive (no flicker).
+        // `body`). Threads: debounce, then FTS off the main thread. Keep
+        // a result set visible only while its query matches the field.
         contactPreview = store.contactSuggestions(for: q)
         // Short queries skip FTS (too broad); clear stale multi-char results.
         if q.count < ThreadTypeahead.minimumQueryLength {
-            threadPreview = []
+            matchedQuery = nil
+            matchedThreads = []
             return
         }
         previewTask = Task {
@@ -2245,7 +2257,9 @@ struct SearchResultsPanel: View {
             guard !Task.isCancelled else { return }
             let matches = await store.threadSuggestions(for: q)
             guard !Task.isCancelled else { return }
-            threadPreview = matches
+            guard q == trimmedSearch else { return }
+            matchedThreads = matches
+            matchedQuery = q
         }
     }
 }
