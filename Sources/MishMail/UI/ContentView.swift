@@ -1717,7 +1717,7 @@ struct Sidebar: View {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                     if store.selectedThreadId == nil { store.moveSelection(1) }
                 })
-                .help("Search — from: to: subject: label: has:attachment is:unread is:starred after: before:")
+                .help("Search — from: to: subject: label: has:attachment is:unread is:starred in:sent filename: older_than:7d after: before:")
                 .padding(.horizontal, 10).padding(.bottom, 8)
                 // Gmail's `/`: focus search.
                 .onChange(of: store.searchFocusToken) { searchFocused = true }

@@ -6,6 +6,8 @@ minor versions may still change behavior.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-22
+
 - **Opening another message no longer throws the thread down the page.** The
   pane kept its raw scroll offset while a long message above the clicked one
   closed, so you landed deep inside the message you had just opened. The
