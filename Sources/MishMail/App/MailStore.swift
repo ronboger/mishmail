@@ -22,6 +22,18 @@ final class LabelPickerState: ObservableObject {
     // True once arrows moved the highlight; space then toggles the
     // highlighted label instead of typing into the filter. Typing resets it.
     var navigated = false
+    // The checked threads the picker acts on, fixed when it opens; nil = the
+    // focused thread. A row can leave the list while the picker is up (its
+    // label came off in that label's view), and Return must then not fall
+    // through to whatever is focused.
+    @Published var bulkTargets: [MailThread]?
+
+    /// Keep the fixed targets current after a label edit or its undo.
+    func absorb(_ updated: [MailThread]) {
+        guard let targets = bulkTargets else { return }
+        let byId = Dictionary(updated.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        bulkTargets = targets.map { byId[$0.id] ?? $0 }
+    }
 }
 
 /// List-row focus (highlight), split out of MailStore so holding ↓ / j only
@@ -410,8 +422,10 @@ final class MailStore {
 
     /// Open the label picker with fresh state — every entry point (shortcut,
     /// command palette, toolbar/"Add category") must go through here so a
-    /// stale query/highlight from the last use never leaks in.
-    func openLabelPicker() {
+    /// stale query/highlight from the last use never leaks in. `bulk` are
+    /// the checked threads; without it the picker acts on the focused one.
+    func openLabelPicker(bulk: [MailThread]? = nil) {
+        labelPicker.bulkTargets = bulk
         labelPicker.query = ""
         labelPicker.highlight = 0
         labelPicker.navigated = false
@@ -3773,7 +3787,9 @@ struct ComposeRequest: Identifiable {
                            openCompose(ComposeRequest(
                                replyTo: msg, forward: true))
                        }
-        case .label: if selectedThread != nil { openLabelPicker() }
+        case .label:
+            if !checkedThreadIds.isEmpty { openLabelPickerForChecked() }
+            else if selectedThread != nil { openLabelPicker() }
         case .undo: if let undo = undoAction { undo.undo() }
         case .compose: openCompose(ComposeRequest(replyTo: nil))
         }
@@ -3793,66 +3809,105 @@ struct ComposeRequest: Identifiable {
         labelsByAccount[accountId] ?? []
     }
 
-    /// The picker's filtered list for a thread — shared by LabelPicker (rows)
-    /// and the window key monitor (space-to-toggle), so both always agree on
-    /// which label is highlighted. Matching is per whitespace token, using
-    /// locale-aware case/diacritic-insensitive comparison.
-    func labelPickerLabels(for thread: MailThread) -> [LabelRow] {
-        userLabels(forAccount: thread.accountId)
+    /// The threads the open picker acts on: the checked ones, else the
+    /// focused one.
+    var labelPickerTargets: [MailThread] {
+        guard let fixed = labelPicker.bulkTargets else { return selectedThread.map { [$0] } ?? [] }
+        let ids = Set(fixed.map(\.id))
+        let live = Dictionary(threads.lazy.filter { ids.contains($0.id) }.map { ($0.id, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        return fixed.map { live[$0.id] ?? $0 }
+    }
+
+    /// The picker's filtered rows — shared by LabelPicker and the window key
+    /// monitor, so both always agree on which label is highlighted. Matching
+    /// is per whitespace token, using locale-aware case/diacritic-insensitive
+    /// comparison.
+    func labelPickerChoices(for targets: [MailThread]) -> [LabelAssignment.Choice] {
+        LabelAssignment.choices(for: targets, labelsByAccount: labelsByAccount)
             .filter { LabelSearch.matches($0.name, query: labelPicker.query) }
     }
 
     /// The "Create <query>" row's label name: the trimmed query, when it
-    /// wouldn't duplicate an existing label on the thread's account.
-    func labelPickerCreateName(for thread: MailThread) -> String? {
-        let name = labelPicker.query.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return nil }
-        let exists = userLabels(forAccount: thread.accountId)
-            .contains { $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
-        return exists ? nil : name
+    /// wouldn't duplicate an existing label on a target's account.
+    func labelPickerCreateName(for targets: [MailThread]) -> String? {
+        LabelAssignment.createName(query: labelPicker.query, threads: targets,
+                                   labelsByAccount: labelsByAccount)
     }
 
-    /// Creates the label on the thread's account, then applies it. The new
+    /// Return, or Space after the arrows: toggle the highlighted label, or
+    /// create the typed one.
+    func activateHighlightedLabel() {
+        let targets = labelPickerTargets
+        guard !targets.isEmpty else { return }
+        let choices = labelPickerChoices(for: targets)
+        let createName = labelPickerCreateName(for: targets)
+        let rowCount = choices.count + (createName != nil ? 1 : 0)
+        let idx = min(labelPicker.highlight, max(rowCount - 1, 0))
+        if let choice = choices[safe: idx] {
+            pickLabel(choice, for: targets)
+        } else if let createName {
+            createLabelAndApply(name: createName, targets: targets)
+        }
+    }
+
+    func pickLabel(_ choice: LabelAssignment.Choice, for targets: [MailThread]) {
+        if labelPicker.bulkTargets != nil {
+            toggleLabel(name: choice.name, labelIds: choice.labelIds, onChecked: targets)
+        } else if let thread = targets.first, let labelId = choice.labelIds[thread.accountId] {
+            toggleLabel(thread, labelId: labelId)
+        }
+    }
+
+    /// Creates the label on every target's account, then applies it. The new
     /// label lands highlighted in the (re-emptied) picker list so the applied
-    /// checkmark is visible.
-    func createLabelAndApply(name: String, thread: MailThread) {
+    /// checkmark is visible. An account where Gmail refuses keeps its threads
+    /// unlabeled, and the notice says so.
+    func createLabelAndApply(name: String, targets: [MailThread]) {
         guard !demoMode else {
             showNotice("Creating labels is disabled in the demo inbox")
             return
         }
-        let accountId = thread.accountId
-        let client = client(for: accountId)
+        let isBulk = labelPicker.bulkTargets != nil
         Task {
-            do {
-                let l = try await client.createLabel(name: name)
-                await MainActor.run {
-                    try? self.db.write { db in
+            var created: [String: String] = [:]
+            for accountId in LabelAssignment.accounts(of: targets) {
+                do {
+                    let l = try await client(for: accountId).createLabel(name: name)
+                    try? await db.write { db in
                         try LabelRow(id: "\(accountId):\(l.id)", accountId: accountId,
                                      gmailLabelId: l.id, name: l.name, type: l.type ?? "user",
                                      color: l.color?.backgroundColor).save(db)
                     }
-                    self.reloadAccounts()
-                    self.labelPicker.query = ""
-                    if let idx = self.userLabels(forAccount: accountId)
-                        .firstIndex(where: { $0.gmailLabelId == l.id }) {
-                        self.labelPicker.highlight = idx
-                    }
-                    self.toggleLabel(thread, labelId: l.id)
+                    created[accountId] = l.id
+                } catch {
+                    lastError = error.localizedDescription
                 }
-            } catch {
-                await MainActor.run { self.lastError = error.localizedDescription }
+            }
+            guard !created.isEmpty else { return }
+            reloadAccounts()
+            labelPicker.query = ""
+            if let idx = labelPickerChoices(for: targets).firstIndex(where: {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) {
+                labelPicker.highlight = idx
+            }
+            if isBulk {
+                toggleLabel(name: name, labelIds: created, onChecked: targets)
+            } else if let thread = targets.first, let labelId = created[thread.accountId] {
+                toggleLabel(thread, labelId: labelId)
             }
         }
     }
 
     /// When the query matches a label that only exists on a *different*
     /// account, name it so the miss isn't silent (labels apply per account).
-    func labelPickerOtherAccountMatch(excluding accountId: String) -> LabelRow? {
+    func labelPickerOtherAccountMatch(excluding accountIds: [String]) -> LabelRow? {
         guard !labelPicker.query.trimmingCharacters(in: .whitespaces).isEmpty,
               accounts.count > 1 else { return nil }
-        let localNames = Set(userLabels(forAccount: accountId).map { $0.name.lowercased() })
+        let localNames = Set(accountIds.flatMap(userLabels(forAccount:)).map { $0.name.lowercased() })
         return labelsByAccount
-            .filter { $0.key != accountId }
+            .filter { !accountIds.contains($0.key) }
             .values.flatMap { $0 }
             .first { label in
                 !localNames.contains(label.name.lowercased())

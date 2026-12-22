@@ -983,6 +983,39 @@ extension MailStore {
                       local: { $0.isStarred = starring })
     }
 
+    /// `l` with checked rows. Needs no focused row. Checked ids can outlive
+    /// their rows; with no row left there is nothing to label.
+    func openLabelPickerForChecked() {
+        let targets = checkedThreadsInOrder
+        guard !targets.isEmpty else { return }
+        openLabelPicker(bulk: targets)
+    }
+
+    /// Bulk label: if any checked thread that can have the label lacks it,
+    /// label them all; else remove it. `labelIds` is the label's id in each
+    /// account. The rows stay checked, so a second label needs no new
+    /// selection.
+    func toggleLabel(name: String, labelIds: [String: String], onChecked targets: [MailThread]) {
+        let plan = LabelAssignment.plan(labelIds: labelIds, threads: targets)
+        guard !plan.groups.isEmpty else { return }
+        func change(_ group: LabelAssignment.Group, _ threads: [MailThread],
+                    add: Bool) -> [MailThread] {
+            let id = group.labelId
+            return mutateThreads(threads, remote: .modify(add: add ? [id] : [],
+                                                          remove: add ? [] : [id])) {
+                $0.applyLabelMutation(add: add ? [id] : [], remove: add ? [] : [id])
+            }
+        }
+        let acted = plan.groups.map { ($0, change($0, $0.threads, add: plan.applies)) }
+        labelPicker.absorb(acted.flatMap(\.1))
+        offerUndo(LabelAssignment.undoLabel(plan, name: name)) { [weak self] in
+            guard let self else { return }
+            let restored = acted.flatMap { change($0.0, $0.1, add: !plan.applies) }
+            self.labelPicker.absorb(restored)
+        }
+        if let notice = LabelAssignment.skippedNotice(plan, name: name) { showNotice(notice) }
+    }
+
     /// Remember pre-star Down/Up neighbors so the next ±1 move stays in the
     /// original list position after the row jumps into Priority. Also sets a
     /// one-shot viewport hold so the list does not scroll up to Priority with

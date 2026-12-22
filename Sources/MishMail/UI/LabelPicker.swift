@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Gmail-style "l" label picker for the selected thread: type to filter,
+/// Gmail-style "l" label picker for the checked threads, else the selected
+/// one: type to filter,
 /// up/down to move, Enter/Space or click to toggle, Esc to close.
 /// (Space only toggles after arrow navigation; while typing it stays a
 /// literal space so multi-word label names remain searchable.)
@@ -33,11 +34,13 @@ struct LabelPicker: View {
                 .ignoresSafeArea()
                 .onTapGesture { store.mailboxOverlay = nil }
 
-            if let thread = store.selectedThread {
-                let labels = store.labelPickerLabels(for: thread)
+            let targets = store.labelPickerTargets
+            if !targets.isEmpty {
+                let accountIds = LabelAssignment.accounts(of: targets)
+                let labels = store.labelPickerChoices(for: targets)
                 // The "Create …" row sits after the matches and is reachable
                 // with the same up/down highlight.
-                let createName = store.labelPickerCreateName(for: thread)
+                let createName = store.labelPickerCreateName(for: targets)
                 let rowCount = labels.count + (createName != nil ? 1 : 0)
                 let highlighted = min(picker.highlight, max(rowCount - 1, 0))
                 VStack(spacing: 0) {
@@ -46,8 +49,8 @@ struct LabelPicker: View {
                         .font(.system(size: 15))
                         .padding(12)
                         .focused($focused)
-                    if store.accounts.count > 1 {
-                        Text(thread.accountId)
+                    if let caption = caption(for: targets, accountIds: accountIds) {
+                        Text(caption)
                             .font(.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12).padding(.bottom, 6)
@@ -62,20 +65,26 @@ struct LabelPicker: View {
                             // empty even when the filter matched.
                             VStack(spacing: 0) {
                                 ForEach(Array(labels.enumerated()), id: \.element.id) { idx, label in
-                                    let applied = thread.labels.contains(label.gmailLabelId)
                                     HStack(spacing: 8) {
-                                        Image(systemName: applied ? "checkmark.square.fill" : "square")
-                                            .foregroundStyle(applied ? Color.notionAccent : .secondary)
+                                        Image(systemName: Self.icon(label.state))
+                                            .foregroundStyle(label.state == .none ? .secondary : Color.notionAccent)
                                         Circle().fill(store.labelTint(label.name, account: label.accountId))
                                             .frame(width: 8, height: 8)
                                         Text(LabelSearch.highlighted(label.name, query: picker.query))
                                             .font(.system(size: 13))
                                         Spacer()
+                                        // Labels apply per account: say
+                                        // before the click who is left out.
+                                        if label.eligible < targets.count {
+                                            Text("\(label.eligible) of \(targets.count)")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                        }
                                     }
                                     .padding(.horizontal, 12).padding(.vertical, 6)
                                     .background(idx == highlighted ? Color.notionAccent.opacity(0.18) : .clear)
                                     .contentShape(Rectangle())
-                                    .onTapGesture { store.toggleLabel(thread, labelId: label.gmailLabelId) }
+                                    .onTapGesture { store.pickLabel(label, for: targets) }
                                     .onHover { if $0 { picker.highlight = idx } }
                                     .id(label.id)
                                 }
@@ -89,18 +98,18 @@ struct LabelPicker: View {
                                     .padding(.horizontal, 12).padding(.vertical, 6)
                                     .background(highlighted == labels.count ? Color.notionAccent.opacity(0.18) : .clear)
                                     .contentShape(Rectangle())
-                                    .onTapGesture { store.createLabelAndApply(name: createName, thread: thread) }
+                                    .onTapGesture { store.createLabelAndApply(name: createName, targets: targets) }
                                     .onHover { if $0 { picker.highlight = labels.count } }
                                     .id(Self.createRowID)
                                 }
                                 if labels.isEmpty, createName == nil {
-                                    Text("No labels in \(thread.accountId)").font(.caption).foregroundStyle(.secondary)
+                                    Text("No labels in \(accountIds.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary)
                                         .padding(12)
                                 }
                                 // A matching label on another account can't be
                                 // applied here — say so instead of silently
                                 // dropping it from the results.
-                                if let other = store.labelPickerOtherAccountMatch(excluding: thread.accountId) {
+                                if let other = store.labelPickerOtherAccountMatch(excluding: accountIds) {
                                     Text("“\(other.name)” is a label in \(other.accountId) — labels apply per account")
                                         .font(.caption).foregroundStyle(.secondary)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -126,8 +135,8 @@ struct LabelPicker: View {
                             // Defer until after the filtered ForEach commits so
                             // the stable row id exists for scrollTo.
                             DispatchQueue.main.async {
-                                scrollToHighlighted(proxy, labels: store.labelPickerLabels(for: thread),
-                                                    createName: store.labelPickerCreateName(for: thread),
+                                scrollToHighlighted(proxy, labels: store.labelPickerChoices(for: targets),
+                                                    createName: store.labelPickerCreateName(for: targets),
                                                     highlight: 0)
                             }
                         }
@@ -165,8 +174,28 @@ struct LabelPicker: View {
         }
     }
 
+    /// Which threads the picker acts on. Nil when it is plain: one thread,
+    /// one account.
+    private func caption(for targets: [MailThread], accountIds: [String]) -> String? {
+        var parts: [String] = []
+        if picker.bulkTargets != nil {
+            parts.append(targets.count == 1 ? "1 selected conversation"
+                                            : "\(targets.count) selected conversations")
+        }
+        if store.accounts.count > 1 { parts.append(accountIds.joined(separator: ", ")) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func icon(_ state: LabelAssignment.State) -> String {
+        switch state {
+        case .none: return "square"
+        case .some: return "minus.square.fill"
+        case .all: return "checkmark.square.fill"
+        }
+    }
+
     /// Scroll the list so the highlighted row (label or Create) is visible.
-    private func scrollToHighlighted(_ proxy: ScrollViewProxy, labels: [LabelRow],
+    private func scrollToHighlighted(_ proxy: ScrollViewProxy, labels: [LabelAssignment.Choice],
                                      createName: String?, highlight: Int) {
         let rowCount = labels.count + (createName != nil ? 1 : 0)
         guard rowCount > 0 else { return }
