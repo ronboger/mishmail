@@ -27,6 +27,23 @@ extension MailStore {
         let replacingDraft: Message?
         /// Stable across the undo window and any offline/scheduled replay.
         var messageId: String = MIMEBuilder.makeMessageID()
+        /// Message-ID of an earlier attempt that may have reached Gmail;
+        /// empty when there was none (see `ResendPolicy`).
+        var attemptedMessageId: String = ""
+
+        private var content: ResendPolicy.Content {
+            .init(from: effectiveFromEmail, to: to, cc: cc, bcc: bcc,
+                  subject: subject, body: body, attachments: attachments)
+        }
+
+        /// Carry the identity of the message this one was restored from, so
+        /// an earlier attempt is still checked before this one goes out.
+        mutating func continueSend(of restored: PendingSend) {
+            messageId = ResendPolicy.messageId(
+                restored: restored.messageId, freshId: messageId,
+                contentChanged: content != restored.content)
+            attemptedMessageId = restored.attemptedMessageId
+        }
 
         /// Effective From identity email.
         var effectiveFromEmail: String {
@@ -46,7 +63,8 @@ extension MailStore {
                 replyToMessageId: replyTo?.id, forward: forward,
                 replacingDraftId: replacingDraft?.id,
                 attachmentsJSON: ScheduledSend.encodeAttachments(attachments),
-                createdAt: Date(), messageId: messageId)
+                createdAt: Date(), messageId: messageId,
+                attemptedMessageId: attemptedMessageId)
         }
     }
 
@@ -101,9 +119,10 @@ extension MailStore {
 
     private enum SendOutcome {
         case sent
-        /// No network: the caller decides where the message waits.
-        case deferredOffline
-        /// Gmail rejected it; the message is back in compose with the error.
+        /// No network, or no answer about an earlier attempt: the message
+        /// waits in the schedule.
+        case deferred(PendingSend, notice: String)
+        /// Not sent; the message is back in compose with the reason.
         case failed
     }
 
@@ -114,23 +133,75 @@ extension MailStore {
         switch await attemptSend(p) {
         case .sent, .failed:
             break
-        case .deferredOffline:
-            queueSendForReconnect(p)
+        case .deferred(let waiting, let notice):
+            queueSendForReconnect(waiting, notice: notice)
         }
     }
 
-    private func attemptSend(_ p: PendingSend) async -> SendOutcome {
+    /// A message with an earlier attempt of unknown outcome is looked up in
+    /// Gmail first; one that was never attempted goes straight out.
+    private func attemptSend(_ pending: PendingSend) async -> SendOutcome {
+        var p = pending
+        if !p.attemptedMessageId.isEmpty {
+            switch ResendPolicy.action(after: await sentCheck(p), messageId: p.messageId,
+                                       attemptedMessageId: p.attemptedMessageId) {
+            case .deliver:
+                break
+            case .alreadySent:
+                await finishAlreadySent(p)
+                return .sent
+            case .returnEdited:
+                // Compose is gone at quit. The row brings the edited text
+                // back after the next launch.
+                if isShuttingDown {
+                    return .deferred(p, notice: ResendPolicy.waitingNotice)
+                }
+                returnEditedSend(p)
+                return .failed
+            case .wait(let hold):
+                if hold == .stopSweep {
+                    isOffline = true
+                    return .deferred(p, notice: OfflinePolicy.queuedSendNotice)
+                }
+                if hold == .hold(.signIn) { requireReauthorization(for: apiAccountId(for: p)) }
+                return .deferred(p, notice: ResendPolicy.waitingNotice)
+            }
+        }
         do {
             try await deliver(p)
             return .sent
         } catch {
+            p.attemptedMessageId = ResendPolicy.attemptedId(
+                afterFailure: error, messageId: p.messageId, previous: p.attemptedMessageId)
             if OfflinePolicy.shouldDefer(error) {
                 isOffline = true
-                return .deferredOffline
+                return .deferred(p, notice: OfflinePolicy.queuedSendNotice)
             }
             restoreFailedSend(p, error: error)
             return .failed
         }
+    }
+
+    /// Gmail already has this exact message. The attempt that delivered it
+    /// threw before its cleanup, so the replaced draft is still there.
+    private func finishAlreadySent(_ p: PendingSend) async {
+        isOffline = false
+        if let draft = p.replacingDraft { await deleteUnderlyingDraft(draft, silent: true) }
+        setPendingDraftSuppressed(p.replacingDraft, suppressed: false)
+        showNotice(ResendPolicy.alreadySentNotice)
+        let account = apiAccountId(for: p)
+        Task { await self.sync(accountId: account) }
+    }
+
+    /// The version from before the user's edit already arrived. Hand the
+    /// edited text back as a new message; a second Send is then a decision.
+    private func returnEditedSend(_ p: PendingSend) {
+        var fresh = p
+        fresh.messageId = MIMEBuilder.makeMessageID()
+        fresh.attemptedMessageId = ""
+        setPendingDraftSuppressed(p.replacingDraft, suppressed: false)
+        lastError = ResendPolicy.returnedEditedMessage
+        composeRequest = fresh.restoredCompose
     }
 
     /// Hand `p` to Gmail. Throws with nothing changed locally, so the caller
@@ -168,7 +239,7 @@ extension MailStore {
 
     /// Park a send that found no network: a scheduled row due *now*, which
     /// the reconnect flush and the poll backstop both pick up.
-    private func queueSendForReconnect(_ p: PendingSend) {
+    private func queueSendForReconnect(_ p: PendingSend, notice: String) {
         let row = p.scheduled(at: Date())
         do {
             try db.write { db in try row.insert(db) }
@@ -179,7 +250,7 @@ extension MailStore {
         reloadScheduledSends()
         // The scheduled row now owns this draft until it is sent, edited, or discarded.
         setPendingDraftSuppressed(p.replacingDraft, suppressed: false)
-        showNotice(OfflinePolicy.queuedSendNotice)
+        showNotice(notice)
     }
 
     /// Update the local visibility before compose opens/closes. The underlying
@@ -341,32 +412,31 @@ extension MailStore {
 
     /// Pull a scheduled message back into compose (nothing is lost).
     func editScheduledSend(_ s: ScheduledSend) {
-        guard takeScheduledSend(s) else { return }
-        let p = pendingSend(from: s)
-        composeRequest = p.restoredCompose
+        guard let row = takeScheduledSend(s) else { return }
+        composeRequest = pendingSend(from: row).restoredCompose
     }
 
-    /// Skip the wait: goes through the normal undo-send window.
+    /// Skip the wait: goes through the normal undo-send window. A row the
+    /// sweep already tried is looked up in Gmail first (`attemptSend`).
     func sendScheduledNow(_ s: ScheduledSend) {
-        guard takeScheduledSend(s) else { return }
-        let p = pendingSend(from: s)
-        queueSend(p)
+        guard let row = takeScheduledSend(s) else { return }
+        queueSend(pendingSend(from: row))
     }
 
     func discardScheduledSend(_ s: ScheduledSend) {
-        if takeScheduledSend(s) { showNotice("Scheduled message discarded") }
+        if takeScheduledSend(s) != nil { showNotice("Scheduled message discarded") }
     }
 
     /// Only hand off a message after claiming its durable queue row.
-    private func takeScheduledSend(_ s: ScheduledSend) -> Bool {
-        guard !isScheduledSendInFlight(s), let id = s.id else { return false }
+    private func takeScheduledSend(_ s: ScheduledSend) -> ScheduledSend? {
+        guard !isScheduledSendInFlight(s), let id = s.id else { return nil }
         do {
-            let removed = try db.write { db in try ScheduledSend.deleteOne(db, key: id) }
+            let removed = try db.write { db in try ScheduledSend.take(db, id: id) }
             reloadScheduledSends()
             return removed
         } catch {
             lastError = error.localizedDescription
-            return false
+            return nil
         }
     }
 
@@ -390,7 +460,8 @@ extension MailStore {
                            bcc: s.bccHeader, subject: s.subject, body: s.body,
                            replyTo: replyTo, forward: s.forward,
                            attachments: s.attachments, replacingDraft: draft,
-                           messageId: messageId)
+                           messageId: messageId,
+                           attemptedMessageId: s.attemptedMessageId)
     }
 
     private func armScheduledSendTimer() {
@@ -445,7 +516,7 @@ extension MailStore {
                   scheduledSends.contains(where: { $0.id == rowId }) else { continue }
             let previous = holds[rowId]
             let now = Date()
-            let p = pendingSend(from: s)
+            var p = pendingSend(from: s)
             let account = apiAccountId(for: p)
             // An account already known to need sign-in is not asked again:
             // each try would hit Google's token endpoint with a dead token.
@@ -461,7 +532,22 @@ extension MailStore {
             var action: ScheduledSendPolicy.Action?
             var failure: Error?
             switch await sentCheck(p) {
-            case .sent:
+            case .found where ResendPolicy.isEdited(
+                messageId: p.messageId, attemptedMessageId: p.attemptedMessageId):
+                // The version from before the edit arrived. The edited text
+                // goes back to the user, once the compose card is free.
+                if composeRequest == nil, !isShuttingDown {
+                    returnEditedSend(p)
+                    _ = try? await db.write { db in try ScheduledSend.deleteOne(db, key: rowId) }
+                    holds[rowId] = nil
+                } else {
+                    if previous?.hold != .rejected {
+                        lastError = ResendPolicy.returnedEditedMessage
+                    }
+                    holds[rowId] = .next(.rejected, previous: previous, now: now)
+                }
+                continue
+            case .found:
                 // An earlier attempt reached Gmail after all. `send` threw
                 // before its cleanup, so the draft it replaced is still
                 // there and would read as an unsent message.
@@ -471,15 +557,16 @@ extension MailStore {
                     await deleteUnderlyingDraft(draft, silent: true)
                 }
                 continue
-            case .notSent:
+            case .notFound:
                 break
-            case .unknown(let error):
+            case .failed(let error):
                 failure = error
                 action = ScheduledSendPolicy.action(
                     afterSentCheckFailure: error, failingSince: previous?.since, now: now)
             }
             if action == nil {
                 do {
+                    try await db.write { db in try ScheduledSend.markAttempted(db, id: rowId) }
                     try await deliver(p)
                     _ = try? await db.write { db in try ScheduledSend.deleteOne(db, key: rowId) }
                     holds[rowId] = nil
@@ -489,6 +576,9 @@ extension MailStore {
                     continue
                 } catch {
                     failure = error
+                    p.attemptedMessageId = ResendPolicy.attemptedId(
+                        afterFailure: error, messageId: p.messageId,
+                        previous: p.attemptedMessageId)
                     action = ScheduledSendPolicy.action(
                         afterSendFailure: error, composeIsOpen: composeRequest != nil,
                         failingSince: previous?.since, now: now)
@@ -577,30 +667,25 @@ extension MailStore {
         Task { await self.sync(accountId: apiAccountId) }
     }
 
-    private enum SentCheck {
-        case sent
-        case notSent
-        /// The lookup itself failed; whether Gmail has the message is unknown.
-        case unknown(Error)
-    }
-
     /// A send timeout (or 5xx) is ambiguous: Gmail may have accepted the
     /// message while the client saw a failure. Search by the stable RFC id
     /// before replaying a persisted send. A lookup that fails is reported
     /// as such — treating it as "not sent" is how a retry becomes a
     /// duplicate (`ScheduledSendPolicy.action(afterSentCheckFailure:)`).
-    private func sentCheck(_ pending: PendingSend) async -> SentCheck {
-        guard let query = SendThreading.rfc822MessageIdQuery(pending.messageId) else {
-            return .notSent
+    private func sentCheck(_ pending: PendingSend) async -> ResendPolicy.Lookup {
+        guard let query = SendThreading.rfc822MessageIdQuery(ResendPolicy.lookupId(
+            messageId: pending.messageId,
+            attemptedMessageId: pending.attemptedMessageId)) else {
+            return .notFound
         }
         do {
             // The mailbox `send` used, which for a reply is the thread's
             // owner and not necessarily `pending.accountId`.
             let page = try await client(for: apiAccountId(for: pending)).listMessages(
                 query: query, maxResults: 1)
-            return (page.messages ?? []).isEmpty ? .notSent : .sent
+            return (page.messages ?? []).isEmpty ? .notFound : .found
         } catch {
-            return .unknown(error)
+            return .failed(error)
         }
     }
 
@@ -833,11 +918,15 @@ extension MailStore {
     /// place when this compose already owns an Outbox row) so closing the
     /// card on a plane never drops the text. A later save that *does* reach
     /// Gmail deletes the Outbox row.
+    ///
+    /// A draft with `missingAttachments` also stays local: a Gmail save
+    /// would replace the only copy of those files.
     func persistDraft(from accountId: String, fromEmail: String = "",
                       to: String, cc: String, bcc: String = "", subject: String,
                       body: String, replyTo message: Message? = nil, forward: Bool = false,
                       forwardAll: Bool = false,
                       attachments: [MIMEBuilder.Attachment] = [],
+                      missingAttachments: [MissingAttachment] = [],
                       replacing draft: Message? = nil,
                       local: LocalDraft? = nil,
                       silent: Bool = false,
@@ -845,7 +934,7 @@ extension MailStore {
                       composingRequestId: UUID? = nil) async -> DraftSaveOutcome {
         // Set when Gmail was reachable but refused the save on the close path.
         var rejection: Error?
-        if !isOffline {
+        if DraftSavePolicy.uploads(isOffline: isOffline, missing: missingAttachments) {
             do {
                 guard let saved = try await saveDraft(
                     from: accountId, fromEmail: fromEmail, to: to, cc: cc, bcc: bcc,
@@ -879,6 +968,7 @@ extension MailStore {
         row.forward = forward; row.forwardAll = forwardAll
         row.replacingDraftId = draft?.id
         row.attachmentsJSON = ScheduledSend.encodeAttachments(attachments)
+        row.missingAttachmentsJSON = MissingAttachment.encode(missingAttachments)
         row.updatedAt = now
         let stored: LocalDraft
         let pending = row
@@ -912,10 +1002,34 @@ extension MailStore {
         if let rejection {
             // `saveDraft` bannered "Draft not saved"; the text is in the Outbox now.
             lastError = DraftSavePolicy.keptAfterRejectionMessage(rejection)
+        } else if !silent, !missingAttachments.isEmpty {
+            lastError = MissingAttachment.keptMessage
         } else if !silent {
             showNotice(OfflinePolicy.localDraftNotice)
         }
         return .keptLocally(stored)
+    }
+
+    /// Download the files of every message source in `missing`. A source
+    /// that is gone, or that lists no files although the message has some,
+    /// stays missing — it must not read as "this draft has no files".
+    func loadMissingAttachments(_ missing: [MissingAttachment]) async -> MissingAttachment.Load {
+        var load = MissingAttachment.Load()
+        for source in missing {
+            guard let id = source.messageId else { continue }
+            let message = messageBody(id: id)
+            do {
+                guard let message else { throw CocoaError(.fileNoSuchFile) }
+                let files = try await loadAttachments(for: message)
+                guard !files.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+                load.loaded.append((source, files))
+            } catch {
+                if OfflinePolicy.shouldDefer(error) { isOffline = true }
+                load.error = error
+                load.errorAccountId = message?.accountId
+            }
+        }
+        return load
     }
 
     // MARK: - Outbox (drafts saved offline)
@@ -954,8 +1068,11 @@ extension MailStore {
 
     /// Upload Outbox drafts as real Gmail drafts, oldest first, skipping the
     /// one open in compose (its editor owns it). Stops at the first
-    /// connectivity failure. One Drafts-mailbox sync afterwards so the
-    /// uploaded rows appear where the user expects them.
+    /// connectivity failure; an account that needs sign-in is skipped, so it
+    /// cannot block the others. A draft whose files still do not load stays
+    /// in the Outbox, and the Gmail draft it replaces stays too. One
+    /// Drafts-mailbox sync afterwards so the uploaded rows appear where the
+    /// user expects them.
     func flushLocalDrafts() async {
         guard !demoMode, !isShuttingDown, !localDraftFlushInFlight else { return }
         localDraftFlushInFlight = true
@@ -969,31 +1086,63 @@ extension MailStore {
         }
         var uploadedAccounts: Set<String> = []
         var uploadedCount = 0
-        for local in rows where local.id != composingLocalDraftId {
+        flush: for local in rows where local.id != composingLocalDraftId {
             guard !isShuttingDown else { break }
             let replyTo = local.replyToMessageId.flatMap { messageBody(id: $0) }
             let draft = local.replacingDraftId.flatMap { messageBody(id: $0) }
+            // The mailbox `saveDraft` uses, so a dead sign-in is reported
+            // for the right account.
+            let account = SendIdentityResolver.apiAccountId(
+                requested: local.accountId,
+                replyAccountId: local.forward ? nil : replyTo?.accountId,
+                draftAccountId: draft?.accountId)
+            guard !accountsNeedingReauth.contains(account) else { continue }
+            var files = local.attachments
             do {
+                let missing = local.missingAttachments
+                if !missing.isEmpty {
+                    // A file the user must supply again: nothing to retry.
+                    guard missing.allSatisfy({ $0.messageId != nil }) else { continue }
+                    let load = await loadMissingAttachments(missing)
+                    if let error = load.error {
+                        switch LocalDraftFlush.disposition(after: error) {
+                        case .stopPass:
+                            break flush
+                        case .skipAccount:
+                            requireReauthorization(for: load.errorAccountId ?? account)
+                        case .keepRow:
+                            break // The Outbox row says that files are missing.
+                        }
+                        continue
+                    }
+                    // Compose can open or discard the row during a download.
+                    let current = try await db.read { db in
+                        try LocalDraft.filter(Column("id") == local.id).fetchOne(db)
+                    }
+                    guard current == local, local.id != composingLocalDraftId else { continue }
+                    files = MissingAttachment.applying(load, missing: missing, files: files).files
+                }
                 guard try await saveDraft(
                     from: local.accountId, fromEmail: local.fromEmail, to: local.toHeader,
                     cc: local.ccHeader, bcc: local.bccHeader, subject: local.subject,
                     body: local.body, replyTo: replyTo, forward: local.forward,
-                    attachments: local.attachments, replacing: draft, silent: true,
+                    attachments: files, replacing: draft, silent: true,
                     syncAfter: false) != nil else { continue }
                 isOffline = false
                 uploadedAccounts.insert(local.accountId)
                 uploadedCount += 1
                 deleteLocalDraft(local, silent: true)
             } catch {
-                if OfflinePolicy.shouldDefer(error) {
+                switch LocalDraftFlush.disposition(after: error) {
+                case .stopPass:
                     isOffline = true
-                    break
+                    break flush
+                case .skipAccount:
+                    // Its later rows are skipped above (accountsNeedingReauth).
+                    requireReauthorization(for: account)
+                case .keepRow:
+                    lastError = "Couldn't upload an offline draft: \(error.localizedDescription)"
                 }
-                if AccountLifecycle.isReauthRequired(error) {
-                    requireReauthorization(for: local.accountId)
-                    break
-                }
-                lastError = "Couldn't upload an offline draft: \(error.localizedDescription)"
             }
         }
         for account in uploadedAccounts {
