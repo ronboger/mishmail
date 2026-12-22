@@ -417,6 +417,18 @@ enum RemoteThreadChange: Codable, Equatable, Sendable {
         }
     }
 
+    /// The labels a message holds once Gmail has applied this change to its
+    /// thread. Trash also takes the message out of the inbox, as Gmail does.
+    func applied(toLabelIds labelIds: String) -> String {
+        switch self {
+        case .modify(let add, let remove):
+            return SyncEngine.applyLabelDelta(labelIds: labelIds, add: add, remove: remove)
+        case .trash:
+            return SyncEngine.applyLabelDelta(
+                labelIds: labelIds, add: ["TRASH"], remove: ["INBOX"])
+        }
+    }
+
     /// True when replaying this would be a no-op (a folded pair cancelled out).
     var isEmpty: Bool {
         if case .modify(let add, let remove) = self { return add.isEmpty && remove.isEmpty }

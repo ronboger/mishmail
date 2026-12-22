@@ -838,9 +838,7 @@ struct ContentView: View {
         // openedThreadId actually changes.
         DetailPaneHost(
             openedThreadId: store.openedThreadId,
-            thread: store.openedThreadId.flatMap { id in
-                store.threads.first(where: { $0.id == id })
-            },
+            thread: store.openedThread,
             compact: compact,
             focusMode: store.threadFocusMode,
             paneHidden: effectivePaneHidden,

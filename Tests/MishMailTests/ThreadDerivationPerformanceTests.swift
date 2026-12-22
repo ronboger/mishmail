@@ -135,7 +135,8 @@ final class ThreadDerivationPerformanceTests: XCTestCase {
                 let batchSeconds = Date().timeIntervalSince(beforeBatch)
                 let chunks = SyncEngine.deriveChunks(touched).count
                 XCTAssertEqual(legacySelects, count * 3)
-                XCTAssertEqual(selects, count + 2 * chunks)
+                // One per thread, two per chunk, one for the queued edits.
+                XCTAssertEqual(selects, count + 2 * chunks + 1)
                 print("PERF derive \(count): legacy=\(legacySelects) SELECTs, \(legacySeconds)s; batch=\(selects) SELECTs, \(batchSeconds)s")
             }
         }

@@ -1062,7 +1062,7 @@ struct AppearanceSettings: View {
                         }
                     }
                 } footer: {
-                    Text("What pins to the top of the Inbox. VIPs only is the tightest — just mail from your VIP senders. Starred is what you've hand-picked; Starred + Important adds everything Gmail predicts matters, which can be a lot. Older starred mail stays in its place in the date list instead of pinning. When more qualify, only the newest pin; the rest stay in the date list.")
+                    Text("What pins to the top of the Inbox. VIPs only is the tightest — just mail from your VIP senders. Starred is what you've hand-picked; Starred + Important adds everything Gmail predicts matters, which can be a lot. Older starred mail stays in its place in the date list instead of pinning. When more qualify, only the newest pin; the rest stay in the date list. Archived starred mail never pins. The Starred mailbox always lists everything you starred.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 

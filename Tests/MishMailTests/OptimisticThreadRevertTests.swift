@@ -115,4 +115,91 @@ final class OptimisticThreadRevertTests: XCTestCase {
         }
         XCTAssertNil(try q.read { try MailThread.fetchOne($0, key: self.threadId) })
     }
+
+    // MARK: - Gmail accepted the edit
+
+    private func star(_ q: DatabaseQueue) throws {
+        let before = try thread(q)
+        var starred = before
+        starred.isStarred = true
+        try q.write { try OptimisticThreadWrite.updateChangedColumns($0, from: before, to: starred) }
+    }
+
+    /// A sync that re-derives the thread before history reports the star
+    /// used to take the star off again.
+    func testConfirmedStarSurvivesADeriveBeforeHistory() throws {
+        let q = try makeDB()
+        try star(q)
+        try q.write { db in
+            try OptimisticThreadWrite.confirm(
+                db, threadId: self.threadId, accountId: self.account,
+                change: .modify(add: ["STARRED"]), rederive: true)
+            try SyncEngine.deriveThreads(db, for: [self.threadId], accountId: self.account)
+        }
+        XCTAssertTrue(try thread(q).isStarred)
+        XCTAssertEqual(try messageLabels(q), ["INBOX STARRED UNREAD", "INBOX STARRED"])
+    }
+
+    func testConfirmHealsARowASyncRevertedMeanwhile() throws {
+        let q = try makeDB()
+        try star(q)
+        let changed = try q.write { db -> Bool in
+            try SyncEngine.deriveThreads(db, for: [self.threadId], accountId: self.account)
+            XCTAssertFalse(try XCTUnwrap(MailThread.fetchOne(db, key: self.threadId)).isStarred)
+            return try OptimisticThreadWrite.confirm(
+                db, threadId: self.threadId, accountId: self.account,
+                change: .modify(add: ["STARRED"]), rederive: true)
+        }
+        XCTAssertTrue(changed)
+        XCTAssertTrue(try thread(q).isStarred)
+    }
+
+    func testConfirmUnderANewerEditLeavesTheThreadRow() throws {
+        let q = try makeDB()   // the user already took the star off again
+        let changed = try q.write { db in
+            try OptimisticThreadWrite.confirm(
+                db, threadId: self.threadId, accountId: self.account,
+                change: .modify(add: ["STARRED"]), rederive: false)
+        }
+        XCTAssertFalse(changed)
+        XCTAssertFalse(try thread(q).isStarred)
+    }
+
+    func testConfirmedTrashAndReadMatchGmail() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try OptimisticThreadWrite.confirm(
+                db, threadId: self.threadId, accountId: self.account,
+                change: .modify(remove: ["UNREAD"]), rederive: true)
+        }
+        XCTAssertFalse(try thread(q).isUnread)
+        try q.write { db in
+            try OptimisticThreadWrite.confirm(
+                db, threadId: self.threadId, accountId: self.account,
+                change: .trash, rederive: true)
+        }
+        let row = try thread(q)
+        XCTAssertTrue(row.inTrash)
+        XCTAssertFalse(row.inInbox)
+        XCTAssertEqual(try messageLabels(q), ["TRASH", "TRASH"])
+    }
+
+    func testDeriveKeepsAnEditThatWaitsInTheQueue() throws {
+        let q = try makeDB()
+        try star(q)
+        try q.write { db in
+            try PendingThreadOp.enqueue(db, accountId: self.account, gmailThreadId: "t1",
+                                        change: .modify(add: ["STARRED"]))
+            try SyncEngine.deriveThreads(db, for: [self.threadId], accountId: self.account)
+        }
+        XCTAssertTrue(try thread(q).isStarred)
+        XCTAssertEqual(try messageLabels(q), ["INBOX UNREAD", "INBOX"],
+                       "message rows stay the revert source")
+        // Dropped from the queue: Gmail's state comes back.
+        try q.write { db in
+            _ = try PendingThreadOp.deleteAll(db)
+            try OptimisticThreadWrite.rederiveOrDelete(db, threadId: self.threadId, accountId: self.account)
+        }
+        XCTAssertFalse(try thread(q).isStarred)
+    }
 }

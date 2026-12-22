@@ -5,8 +5,8 @@ import GRDB
 /// labels, snooze). Pure over a `Database` so tests run it in memory.
 ///
 /// An optimistic edit writes the thread row only. Message rows keep Gmail's
-/// last known labels until history reports the edit; they are the source a
-/// rejected edit reverts from.
+/// last known labels until Gmail accepts the edit (`confirm`); they are the
+/// source a rejected edit reverts from.
 enum OptimisticThreadWrite {
     /// Persist only columns changed by this user action. A whole-row save can
     /// overwrite a newer sync-derived subject, participant set, or reminder.
@@ -46,6 +46,32 @@ enum OptimisticThreadWrite {
         if old.lastInboundDate != updated.lastInboundDate {
             try update("lastInboundDate", updated.lastInboundDate)
         }
+    }
+
+    /// Gmail accepted an edit: patch the thread's message rows with the same
+    /// labels, exactly as history will report them later (label deltas are
+    /// idempotent, so the replay changes nothing). With `rederive`, also settle
+    /// the thread row from them. Returns whether the thread row changed.
+    @discardableResult
+    static func confirm(
+        _ db: Database, threadId: String, accountId: String,
+        change: RemoteThreadChange, rederive: Bool
+    ) throws -> Bool {
+        for row in try Row.fetchAll(
+            db, sql: "SELECT id, labelIds FROM message WHERE threadId = ? AND accountId = ?",
+            arguments: [threadId, accountId]) {
+            let old: String = row["labelIds"]
+            let id: String = row["id"]
+            let new = change.applied(toLabelIds: old)
+            guard new != old else { continue }
+            try db.execute(
+                sql: "UPDATE message SET labelIds = ?, isUnread = ? WHERE id = ?",
+                arguments: [new, SyncEngine.labelIdsContain(new, "UNREAD"), id])
+        }
+        guard rederive, let before = try MailThread.fetchOne(db, key: threadId)
+        else { return false }
+        try SyncEngine.deriveThreads(db, for: [threadId], accountId: accountId)
+        return try MailThread.fetchOne(db, key: threadId) != before
     }
 
     /// Undo an optimistic thread edit that Gmail rejected (or an offline

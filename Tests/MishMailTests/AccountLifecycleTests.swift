@@ -158,6 +158,7 @@ final class AccountLifecycleTests: XCTestCase {
         for id in ["a@x.com", "b@x.com"] {
             defaults.set(30, forKey: "backfill.window.\(id)")
             defaults.set(true, forKey: "backfill.starred.\(id)")
+            defaults.set(true, forKey: SyncEngine.starredBackfillKey(accountId: id))
             defaults.set(true, forKey: SyncEngine.attachmentRepairDefaultsKey(accountId: id))
         }
         defaults.set(30, forKey: "syncWindowDays.a@x.com")
@@ -166,6 +167,8 @@ final class AccountLifecycleTests: XCTestCase {
 
         XCTAssertNil(defaults.object(forKey: "backfill.window.a@x.com"))
         XCTAssertNil(defaults.object(forKey: "backfill.starred.a@x.com"))
+        XCTAssertNil(defaults.object(
+            forKey: SyncEngine.starredBackfillKey(accountId: "a@x.com")))
         XCTAssertNil(defaults.object(forKey: "backfill.attachments.a@x.com"))
         XCTAssertEqual(defaults.integer(forKey: "syncWindowDays.a@x.com"), 30,
                        "the user's Keep-mail-from choice is a preference, not sync state")

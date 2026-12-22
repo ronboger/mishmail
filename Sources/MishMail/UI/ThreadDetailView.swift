@@ -85,6 +85,8 @@ struct ThreadDetailView: View {
     @State private var bodyPrepByMessageId: [String: MessageHTMLPrep] = [:]
     @State private var threadAttachments: [(message: Message, attachment: AttachmentRow)] = []
     @State private var scrollAnchor = ThreadScrollAnchor()
+    /// Keeps the card being read in place while cards around it resize.
+    @State private var scrollHold = ThreadScrollHold()
     @State private var aiSummary: String?
     /// Identifies the running summary so a late stream cannot write into
     /// the next thread after the user moves on.
@@ -206,6 +208,7 @@ struct ThreadDetailView: View {
                 // Message cards are cheap while collapsed and only expanded cards
                 // mount WKWebView. An eager stack avoids LazyVStack's geometry
                 // cache repeatedly invalidating around dynamically sized WebViews.
+                ReadingReserveLayout(viewportHeight: viewportHeight) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                         .font(.system(size: 19 * fontScale, weight: .semibold))
@@ -289,18 +292,21 @@ struct ThreadDetailView: View {
                                     message: message,
                                     onNeedBody: { loadBodyIfNeeded(id: message.id) })
                                     .padding(.horizontal)
+                                    .background(ThreadScrollMarker(
+                                        messageId: message.id, hold: scrollHold))
                                     .id(message.id)
                             }
                         } else {
                             messageCard(for: message,
                                         lastNonDraftId: messageRoles.lastNonDraftId,
-                                        viewportHeight: viewportHeight, proxy: proxy)
+                                        proxy: proxy)
                         }
                     }
 
                 }
                 .scrollTargetLayout()
                 .padding(.vertical)
+                }
             }
             // Stable top anchor for reading; inline reply uses one-shot bottom
             // scrollTo so dismiss does not flip anchors and jump the thread.
@@ -397,6 +403,12 @@ struct ThreadDetailView: View {
             .onChange(of: store.suppressedDraftMessageIds) {
                 refreshMessages(proxy: proxy)
             }
+            // The banner and the draft card come and go above or beside what is
+            // being read. This runs before the layout pass that moves it.
+            .onChange(of: showDraftBanner) {
+                guard !inlineComposeActive, scrollWrite == nil else { return }
+                scrollHold.holdTopVisible()
+            }
             .onChange(of: inlineComposeActive) { _, active in
                 if active {
                     beginInlineComposeScroll(proxy: proxy)
@@ -432,6 +444,7 @@ struct ThreadDetailView: View {
                 cancelSummary()
                 disarmAutoPin()
                 scrollWrite = nil
+                scrollHold.release()
                 scrollDisarmGate.setWheelArmed(false)
                 detailLoadGeneration &+= 1
                 refreshTask?.cancel()
@@ -509,11 +522,14 @@ struct ThreadDetailView: View {
     /// binding-driven post-layout anchoring must be an explicit `scrollTo`.)
     private func applyScrollAnchor(_ id: String?, proxy: ScrollViewProxy, write: UUID? = nil) {
         scrollAnchor.id = id
+        scrollHold.release()
         guard let id else { return }
         DispatchQueue.main.async {
             if let write, scrollWrite != write { return }
             var t = Transaction()
             t.animation = nil
+            // A hold taken since the request would undo this move.
+            scrollHold.release()
             withTransaction(t) {
                 proxy.scrollTo(id, anchor: .top)
             }
@@ -523,7 +539,7 @@ struct ThreadDetailView: View {
     private enum InlineScrollRestore: Equatable {
         case unset
         case threadTop
-        case message(String)
+        case message(ThreadScrollHold.Position)
     }
 
     private struct ScrollOffsetDisarmModifier: ViewModifier {
@@ -546,7 +562,7 @@ struct ThreadDetailView: View {
 
     /// Split out of `body`: the full MessageCard initializer inside the
     /// thread ForEach is too much for the type checker in one expression.
-    private func messageCard(for message: Message, lastNonDraftId: String?, viewportHeight: CGFloat, proxy: ScrollViewProxy) -> some View {
+    private func messageCard(for message: Message, lastNonDraftId: String?, proxy: ScrollViewProxy) -> some View {
         MessageCard(message: message,
                     isLast: message.id == lastNonDraftId,
                     attachments: attachmentsByMessageId[message.id] ?? [],
@@ -556,6 +572,7 @@ struct ThreadDetailView: View {
                     expandPolicy: messageExpandPolicy,
                     expandedMessageIds: $expandedMessageIds,
                     loadImagesForThread: $loadRemoteImagesForThread,
+                    onWillToggle: { scrollHold.hold(message.id) },
                     onReply: { onReply(message) },
                     onBlockSender: { email in
                         blockTarget = BlockTarget(email: email, thread: nil)
@@ -575,13 +592,23 @@ struct ThreadDetailView: View {
                         Task { await refreshUnsubscribeHeaders(message) }
                     })
             .padding(.horizontal)
+            .background(ThreadScrollMarker(messageId: message.id, hold: scrollHold))
             .id(message.id)
-            // Reserve scroll range outside the last card. Short mail keeps its
-            // natural size and the top anchor remains reachable after paint.
-            .frame(minHeight: messages.count > 1 && messages.last?.id == message.id
-                && message.bodyHTML?.isEmpty == false && expandedMessageIds.contains(message.id)
-                && !inlineComposeActive ? viewportHeight : nil,
-                   alignment: .top)
+            .alignmentGuide(message.id == readingReserveMessageId
+                            ? .readingTop : .noReadingTop) { $0[.top] }
+    }
+
+    /// The open message whose top must stay reachable while its body loads.
+    /// One id only: a stack averages explicit guides, so two would point at
+    /// neither card. Short plain-text mail keeps its natural height. A body
+    /// still on its way counts too: without the space the closing card pulls
+    /// the scroll range in, and the clicked one jumps until the body lands.
+    private var readingReserveMessageId: String? {
+        guard messages.count > 1, !inlineComposeActive else { return nil }
+        return messages.last {
+            expandedMessageIds.contains($0.id)
+                && ($0.bodyHTML?.isEmpty == false || Self.needsBodyLoad($0))
+        }?.id
     }
 
     private var inlineComposeActive: Bool {
@@ -615,8 +642,10 @@ struct ThreadDetailView: View {
     private func beginInlineComposeScroll(proxy: ScrollViewProxy) {
         guard let requestID = store.composeRequest?.id, pinnedComposeRequestId != requestID else { return }
         if inlineScrollRestore == .unset {
-            if let id = scrollAnchor.id {
-                inlineScrollRestore = .message(id)
+            if let position = scrollHold.topVisiblePosition() {
+                inlineScrollRestore = .message(position)
+            } else if let id = scrollAnchor.id {
+                inlineScrollRestore = .message(.init(messageId: id, offsetY: 0))
             } else {
                 inlineScrollRestore = .threadTop
             }
@@ -647,14 +676,22 @@ struct ThreadDetailView: View {
                     guard scrollWrite == write else { return }
                     var inner = Transaction()
                     inner.animation = nil
+                    // A hold taken since the request would undo this move.
+                    scrollHold.release()
                     withTransaction(inner) {
                         proxy.scrollTo(ComposePlacement.threadTopScrollId, anchor: .top)
                     }
                     DispatchQueue.main.async { if scrollWrite == write { scrollWrite = nil } }
                 }
-            case .message(let id):
-                applyScrollAnchor(id, proxy: proxy, write: write)
-                DispatchQueue.main.async { if scrollWrite == write { scrollWrite = nil } }
+            case .message(let position):
+                // Next turn: the closing compose gives its height back first.
+                DispatchQueue.main.async {
+                    guard scrollWrite == write else { return }
+                    if !scrollHold.hold(at: position) {
+                        proxy.scrollTo(position.messageId, anchor: .top)
+                    }
+                    DispatchQueue.main.async { if scrollWrite == write { scrollWrite = nil } }
+                }
             }
         }
     }
@@ -668,6 +705,7 @@ struct ThreadDetailView: View {
         guard let target else { return }
         let write = UUID()
         scrollWrite = write
+        scrollHold.release()
         var t = Transaction()
         t.animation = nil
         withTransaction(t) {
@@ -676,6 +714,8 @@ struct ThreadDetailView: View {
                 guard scrollWrite == write else { return }
                 var inner = Transaction()
                 inner.animation = nil
+                // A hold taken since the request would undo this move.
+                scrollHold.release()
                 withTransaction(inner) {
                     proxy.scrollTo(target, anchor: .bottom)
                 }
@@ -724,6 +764,12 @@ struct ThreadDetailView: View {
             // Cheap display comparison: a full `!=` walked every hydrated
             // body (multi-MB HTML) on the main actor per sync refresh.
             guard !ThreadRefresh.isDisplayEquivalent(merged, messages) else { return }
+            // An active hold already names the right card (a click just before
+            // this landed); an inline reply pins its own target.
+            if !wasEmpty, !scrollHold.isHolding, scrollWrite == nil,
+               !(inlineComposeActive && autoPinInlineScroll) {
+                scrollHold.holdTopVisible()
+            }
             messages = merged
             backfillUnsubscribeHeaders()
             if wasEmpty {
@@ -1477,6 +1523,8 @@ struct MessageCard: View {
     @Binding var expandedMessageIds: Set<String>
     /// Session-wide opt-in shared by every card in the open thread.
     @Binding var loadImagesForThread: Bool
+    /// Runs just before this card opens or closes.
+    let onWillToggle: () -> Void
     let onReply: () -> Void
     /// Parent owns the confirmation dialog for sender blocking.
     let onBlockSender: (String) -> Void
@@ -1563,6 +1611,7 @@ struct MessageCard: View {
          expandPolicy: MessageExpandPolicy = .single,
          expandedMessageIds: Binding<Set<String>>,
          loadImagesForThread: Binding<Bool> = .constant(false),
+         onWillToggle: @escaping () -> Void = {},
          onReply: @escaping () -> Void,
          onBlockSender: @escaping (String) -> Void = { _ in },
          onNeedBody: @escaping () -> Void = {},
@@ -1578,6 +1627,7 @@ struct MessageCard: View {
         self.expandPolicy = expandPolicy
         self._expandedMessageIds = expandedMessageIds
         self._loadImagesForThread = loadImagesForThread
+        self.onWillToggle = onWillToggle
         self.onReply = onReply
         self.onBlockSender = onBlockSender
         self.onNeedBody = onNeedBody
@@ -1665,19 +1715,19 @@ struct MessageCard: View {
 
     private func toggleExpanded() {
         let willExpand = !expanded
-        withAnimation(.easeOut(duration: 0.12)) {
-            expandedMessageIds = expandPolicy.applyingToggle(
-                id: message.id, currently: expandedMessageIds)
-        }
+        // Not animated: opening this card can close a tall one above it, and
+        // interpolating both heights slides the clicked header around.
+        onWillToggle()
+        expandedMessageIds = expandPolicy.applyingToggle(
+            id: message.id, currently: expandedMessageIds)
         if willExpand { onNeedBody() }
     }
 
     private func expandCard() {
         if !expanded {
-            withAnimation(.easeOut(duration: 0.12)) {
-                expandedMessageIds = expandPolicy.applyingExpand(
-                    id: message.id, currently: expandedMessageIds)
-            }
+            onWillToggle()
+            expandedMessageIds = expandPolicy.applyingExpand(
+                id: message.id, currently: expandedMessageIds)
             onNeedBody()
         }
     }
@@ -3036,6 +3086,14 @@ struct HTMLBodyView: NSViewRepresentable {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.swapGeneration == generation else { return }
                     self.setHeight?(published)
+                    // Writing an equal height invalidates nothing, but the
+                    // frame may still come from an older cached height. Ask
+                    // for a new size, or the body stays hidden until the
+                    // render timeout.
+                    if let container = self.container,
+                       abs(container.bounds.height - published) > 1 {
+                        container.invalidateIntrinsicContentSize()
+                    }
                 }
             }
             if observation.isStable, let key = loadedKey {

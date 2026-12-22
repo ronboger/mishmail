@@ -398,4 +398,47 @@ final class SystemLabelReconcileTests: XCTestCase {
                            "INBOX Label_7")
         }
     }
+
+    // MARK: - All-time star reconcile
+
+    func testStarChangesFollowTheListingForMailOfAnyAge() {
+        func row(_ id: String, _ labels: String) -> SystemLabelReconcile.Row {
+            .init(id: "\(account):\(id)", gmailId: id, threadId: "\(account):t",
+                  labelIds: labels, date: .distantPast)
+        }
+        let rows = [row("add", "INBOX"), row("keep", "STARRED"), row("drop", "INBOX STARRED"),
+                    row("trash", "STARRED TRASH")]
+        let ids: Set<String> = ["add", "keep"]
+        func result(_ complete: Bool) -> [String: String] {
+            Dictionary(uniqueKeysWithValues: SystemLabelReconcile.starChanges(
+                rows: rows, starred: Listing(ids: ids, complete: complete))
+                .map { ($0.id, $0.newLabelIds) })
+        }
+        XCTAssertEqual(result(true), ["\(account):add": "INBOX STARRED", "\(account):drop": "INBOX"])
+        XCTAssertEqual(result(false), ["\(account):add": "INBOX STARRED"],
+                       "a cut-off listing proves no star is gone")
+    }
+
+    func testStarRowsReadsListedAndStarredRowsOfOneAccount() throws {
+        let q = try DatabaseQueue()
+        try AppDatabase.migrator.migrate(q)
+        try q.write { db in
+            for account in [self.account, self.other] {
+                try Account(id: account, displayName: "", historyId: nil,
+                            lastSyncAt: nil, senderName: "").save(db)
+                for (id, labels) in [("listed", "INBOX"), ("starred", "STARRED"), ("plain", "INBOX")] {
+                    try Message(id: "\(account):\(id)", accountId: account, gmailId: id,
+                                threadId: "\(account):t", fromHeader: "", toHeader: "",
+                                ccHeader: "", bccHeader: "", subject: "", date: Date(),
+                                snippet: "", bodyText: "", bodyHTML: nil, messageIdHeader: "",
+                                referencesHeader: "", labelIds: labels, isUnread: false,
+                                hasAttachment: false).insert(db)
+                }
+            }
+        }
+        let rows = try q.read {
+            try SystemLabelReconcile.starRows($0, accountId: self.account, listed: ["listed", "uncached"])
+        }
+        XCTAssertEqual(Set(rows.map(\.id)), ["\(account):listed", "\(account):starred"])
+    }
 }

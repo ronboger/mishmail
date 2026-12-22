@@ -395,4 +395,26 @@ final class PrioritySplitTests: XCTestCase {
         XCTAssertEqual(priority.map(\.gmailThreadId), ["i1", "i2"])
         XCTAssertEqual(rest.map(\.gmailThreadId), ["i3", "i4"])
     }
+
+    func testVIPsAboveTheStarsDoNotUseUpTheCap() {
+        let threads = [
+            thread("v1", lastDate: Date(timeIntervalSince1970: 6)),
+            thread("v2", starred: true, lastDate: Date(timeIntervalSince1970: 5)),
+            thread("s1", starred: true, lastDate: Date(timeIntervalSince1970: 4)),
+            thread("s2", starred: true, lastDate: Date(timeIntervalSince1970: 3)),
+            thread("s3", starred: true, lastDate: Date(timeIntervalSince1970: 2)),
+        ]
+        let (priority, rest) = PrioritySplit.partition(
+            threads, mode: .starred,
+            vipThreadIds: ["a@x.com:v1", "a@x.com:v2"],
+            vipAlwaysPins: true, maxCount: 2)
+        XCTAssertEqual(priority.map(\.gmailThreadId), ["v1", "v2", "s1", "s2"])
+        XCTAssertEqual(rest.map(\.gmailThreadId), ["s3"])
+
+        // Candidate trim agrees with the partition.
+        let capped = PriorityCandidates.capped(
+            threads.filter(\.isStarred), maxCount: 2, exempt: ["a@x.com:v1", "a@x.com:v2"])
+        XCTAssertEqual(capped.map(\.gmailThreadId), ["v2", "s1", "s2"])
+        XCTAssertEqual(PriorityCandidates.capped(threads, maxCount: 0, exempt: []).count, 5)
+    }
 }

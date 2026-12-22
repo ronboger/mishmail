@@ -6,6 +6,26 @@ minor versions may still change behavior.
 
 ## [Unreleased]
 
+- **Opening another message no longer throws the thread down the page.** The
+  pane kept its raw scroll offset while a long message above the clicked one
+  closed, so you landed deep inside the message you had just opened. The
+  clicked message now stays where it is. New mail, the draft banner, and
+  closing an inline reply keep your exact reading position too.
+- **Stars stay on.** A star, archive, or read mark could flip back for up to a
+  minute when a sync touched the same thread first. Changes that wait for the
+  network are also kept through a sync, and quick repeated changes to one
+  conversation now reach Gmail in order.
+- **Starred shows what Gmail has.** Every account checks its full starred list
+  once more after this update, and again whenever Gmail's sync history
+  expires. Before, stars on older mail could be missing for good.
+- **Priority pins the number you set.** VIP mail no longer uses up the "Pin at
+  most" slots, and the header links to all starred mail when more is starred
+  than the section shows.
+- The reading pane no longer blanks when the open conversation leaves the
+  list, for example when you archive it on another device.
+- A message body no longer stays hidden for two seconds when its height
+  matches an older measurement.
+
 ## [0.7.1] - 2026-12-08
 
 - Message cards keep their measured height when reopened. Quoted text and late-loading images can still resize a card when its content changes.

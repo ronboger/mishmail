@@ -104,6 +104,7 @@ enum AccountLifecycle {
     static func backfillFlagKeys(accountId: String) -> [String] {
         ["backfill.window.\(accountId)",
          "backfill.starred.\(accountId)",
+         SyncEngine.starredBackfillKey(accountId: accountId),
          SyncEngine.attachmentRepairDefaultsKey(accountId: accountId)]
     }
 

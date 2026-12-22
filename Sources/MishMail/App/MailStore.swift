@@ -1426,6 +1426,7 @@ struct ComposeRequest: Identifiable {
     /// AES decrypt + HMAC on every render.
     func thread(withId id: String) -> MailThread? {
         threads.first { $0.id == id }
+            ?? (openedThreadFallback?.id == id ? openedThreadFallback : nil)
             ?? (splitThreadSnapshot?.id == id ? splitThreadSnapshot : nil)
     }
 
@@ -1455,7 +1456,33 @@ struct ComposeRequest: Identifiable {
     }
 
     var selectedThread: MailThread? {
-        threads.first { $0.id == selectedThreadId }
+        guard let id = selectedThreadId else { return nil }
+        return threads.first { $0.id == id }
+            ?? (openedThreadFallback?.id == id ? openedThreadFallback : nil)
+    }
+
+    /// The open conversation, also after a reload dropped its row from the
+    /// list (archived on another device, a filter that no longer matches).
+    /// Without the fallback the pane blanked while it was being read.
+    var openedThread: MailThread? {
+        guard let id = openedThreadId else { return nil }
+        return threads.first { $0.id == id }
+            ?? (openedThreadFallback?.id == id ? openedThreadFallback : nil)
+    }
+    private var openedThreadFallback: MailThread?
+
+    /// Keep the fallback in step with an edit; Trash and Spam close it.
+    func updateOpenedThreadFallback(with updated: MailThread) {
+        guard openedThreadFallback?.id == updated.id else { return }
+        openedThreadFallback = updated.inTrash || updated.inSpam ? nil : updated
+    }
+
+    /// Selection write from the List. The table reports nil when the selected
+    /// row leaves it, which is not the user closing the conversation.
+    func selectFromList(_ id: String?) {
+        if id == nil, let openedThreadId, openedThreadId == selectedThreadId,
+           openedThreadFallback?.id == openedThreadId { return }
+        selectThread(id, intent: .click)
     }
 
     func setActiveAccount(_ id: String?) {
@@ -1543,6 +1570,10 @@ struct ComposeRequest: Identifiable {
     /// action's bounded calls finish before the next bulk action's start.
     @ObservationIgnored
     var bulkRemoteTail: Task<Void, Never>?
+    /// Newest Gmail push per thread id, so edits of one thread arrive in the
+    /// order the user made them. The entry goes away when its push ends.
+    @ObservationIgnored
+    var threadRemoteTails: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     /// Rapid triage reconciles once after the user pauses instead of launching
     /// a full list/count query for every key press.
     @ObservationIgnored
@@ -2650,6 +2681,10 @@ struct ComposeRequest: Identifiable {
             return UserDefaults.standard.integer(forKey: "priorityMaxCount")
         }()
         let priorityHiddenCategories = chips.category.hide
+        // Same default as ThreadListView's @AppStorage: absent means on.
+        let vipAlwaysPins = UserDefaults.standard.object(forKey: "vipAlwaysPins") == nil
+            || UserDefaults.standard.bool(forKey: "vipAlwaysPins")
+        let openedId = openedThreadId
         let pool = db
 
         threadReloadTask?.cancel()
@@ -2664,6 +2699,8 @@ struct ComposeRequest: Identifiable {
                 /// merged list, so Load older cannot skip rows between the
                 /// true page end and an older starred candidate.
                 var nextCursor: ThreadListCursor?
+                /// The open conversation when this list does not hold it.
+                var openedOffList: MailThread?
             }
             let reloadKind = search.isEmpty ? "view" : "search"
             let totalInterval = PerfMetrics.begin(.reloadTotal, meta: reloadKind)
@@ -2716,9 +2753,13 @@ struct ComposeRequest: Identifiable {
                        base, mode: priorityMode,
                        hiddenCategories: priorityHiddenCategories,
                        newerThan: PrioritySplit.cutoff(days: priorityWindowDays),
-                       maxCount: priorityMaxCount,
                        inboundSort: inboundSort) {
-                    let candidates = try candReq.fetchAll(db)
+                    let found = try candReq.fetchAll(db)
+                    let candidates = PriorityCandidates.capped(
+                        found, maxCount: priorityMaxCount,
+                        exempt: vipAlwaysPins
+                            ? MailStore.computeVIPThreadIds(threads: found, activeVIP: activeVIP)
+                            : [])
                     listPage = PriorityCandidates.merge(
                         page: page, candidates: candidates, inboundSort: inboundSort)
                 }
@@ -2731,9 +2772,14 @@ struct ComposeRequest: Identifiable {
                         db: db, activeAccount: activeAccount, badgeAccount: badgeAccount,
                         hideCategories: inboxHideCategories)
                 }
+                var openedOffList: MailThread?
+                if let openedId, !listPage.contains(where: { $0.id == openedId }) {
+                    openedOffList = try MailThread.fetchOne(db, key: openedId)
+                }
                 return ReloadPayload(threads: listPage, vipHits: vipHits,
                                      counts: counts, badge: badge, hasMore: hasMore,
-                                     nextCursor: nextCursor)
+                                     nextCursor: nextCursor,
+                                     openedOffList: openedOffList)
             }
             if let payload {
                 totalInterval.end(extraMeta: "n=\(payload.threads.count)")
@@ -2771,6 +2817,14 @@ struct ComposeRequest: Identifiable {
                 // publishes even when the value is equal, and a background
                 // poll that changed nothing would otherwise re-run the list's
                 // layout pass, the sidebar badges and the paging footer.
+                // Before the list swap, so no update sees the open row missing.
+                var fallback: MailThread?
+                if let id = self.openedThreadId, !list.contains(where: { $0.id == id }) {
+                    // Opened after this query started: keep the row we have.
+                    let row = id == openedId ? payload.openedOffList : self.openedThread
+                    if let row, !row.inTrash, !row.inSpam { fallback = row }
+                }
+                if fallback != self.openedThreadFallback { self.openedThreadFallback = fallback }
                 if list != self.threads { self.threads = list }
                 // Drop multi-select checks for rows that left the list.
                 if !self.checkedThreadIds.isEmpty {

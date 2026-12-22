@@ -136,6 +136,45 @@ enum SystemLabelReconcile {
         }
     }
 
+    /// Cached rows the starred listing says something about: the listed ones,
+    /// and every row that holds STARRED now.
+    static func starRows(_ db: Database, accountId: String,
+                         listed: Set<String>) throws -> [Row] {
+        func rows(_ predicate: String, _ arguments: [String]) throws -> [Row] {
+            try GRDB.Row.fetchAll(db, sql: """
+                SELECT id, gmailId, threadId, labelIds, date FROM message
+                WHERE accountId = ? AND \(predicate)
+                """, arguments: StatementArguments([accountId] + arguments)).map {
+                    Row(id: $0["id"], gmailId: $0["gmailId"], threadId: $0["threadId"],
+                        labelIds: $0["labelIds"], date: $0["date"])
+                }
+        }
+        var byId: [String: Row] = [:]
+        for row in try rows("(' ' || labelIds || ' ') LIKE '% STARRED %'", []) {
+            byId[row.id] = row
+        }
+        for chunk in SyncEngine.sqlChunks(listed.map { "\(accountId):\($0)" }) {
+            for row in try rows("id IN (\(SyncEngine.placeholders(chunk.count)))", Array(chunk)) {
+                byId[row.id] = row
+            }
+        }
+        return Array(byId.values)
+    }
+
+    /// STARRED alone, for mail of any age. The listing leaves out Trash and
+    /// Spam, so it says nothing about rows that sit there. Pure — unit-tested.
+    static func starChanges(rows: [Row], starred: Listing) -> [Change] {
+        rows.compactMap { row in
+            var labels = Set(row.labelIds.split(whereSeparator: \.isWhitespace).map(String.init))
+            guard !labels.contains("TRASH"), !labels.contains("SPAM") else { return nil }
+            let original = labels
+            apply("STARRED", starred, row.gmailId, mayRemove: true, to: &labels)
+            guard labels != original else { return nil }
+            return Change(id: row.id, threadId: row.threadId, oldLabelIds: row.labelIds,
+                          newLabelIds: labels.sorted().joined(separator: " "))
+        }
+    }
+
     /// Gmail ids for the capped metadata refresh, most useful first: rows
     /// the listings could not cover (their system labels are still as
     /// cached), then the rest, each newest first. Pure — unit-tested.

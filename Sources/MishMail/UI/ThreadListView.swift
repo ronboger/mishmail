@@ -379,7 +379,7 @@ struct ThreadListView: View {
             ScrollViewReader { proxy in
             ThreadSelectionList(
                 topMargin: 40 * fontScale,
-                onSelect: { store.selectThread($0, intent: .click) }
+                onSelect: { store.selectFromList($0) }
             ) {
                 ThreadListSections(
                     grouped: grouped,
@@ -513,6 +513,25 @@ private struct ThreadSelectionList<Content: View>: View {
     }
 }
 
+/// Trailing link in the Priority header while more mail is starred than the
+/// section holds (the pin cap, the recency window, archived stars). Its own
+/// view so a sidebar count change does not rebuild the rows.
+private struct AllStarredLink: View {
+    @Environment(MailStore.self) private var store
+    let shownCount: Int
+
+    var body: some View {
+        let total = store.unreadCounts["starred"] ?? 0
+        if shownCount > 0, total > shownCount {
+            Button("All \(total) starred") { store.goTo(.starred) }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.notionAccent)
+                .help("\(shownCount) of \(total) starred conversations are pinned here. Open Starred to see them all.")
+                .accessibilityIdentifier("allStarredLink")
+        }
+    }
+}
+
 /// Section headers, rows, and the load-older footer. Equatable (by
 /// conformance only — see `ThreadSelectionList`) on the
 /// layout generation (plus the collapsed set its headers draw), so a focus
@@ -605,6 +624,10 @@ private struct ThreadListSections: View, Equatable {
                             .foregroundStyle(.orange)
                     }
                     Text(title)
+                    if title == Self.prioritySection {
+                        Spacer(minLength: 8)
+                        AllStarredLink(shownCount: threads.count { $0.isStarred })
+                    }
                 }
                 .font(.system(size: 12 * fontScale, weight: .semibold))
                 .foregroundStyle(.secondary)

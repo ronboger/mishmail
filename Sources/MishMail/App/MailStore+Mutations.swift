@@ -39,7 +39,7 @@ extension MailStore {
         let client = client(for: thread.accountId)
         let gmailThreadId = thread.gmailThreadId
         let isDemo = demoMode
-        Task {
+        enqueueRemotePush(for: [thread.id]) { token in
             switch await persistence.value {
             case .failure(let error):
                 await MainActor.run {
@@ -59,9 +59,30 @@ extension MailStore {
             guard !isDemo else { return }
             await self.applyRemoteThreadChange(
                 remote, client: client, accountId: thread.accountId,
-                gmailThreadId: gmailThreadId)
+                gmailThreadId: gmailThreadId, token: token)
         }
         return updated
+    }
+
+    /// Run one Gmail push after every earlier push for the same threads.
+    /// Independent tasks could overtake each other: a quick star then unstar
+    /// could reach Gmail reversed and leave the thread starred.
+    @discardableResult
+    private func enqueueRemotePush(
+        for threadIds: [String],
+        _ push: @escaping @MainActor (UUID) async -> Void
+    ) -> Task<Void, Never> {
+        let token = UUID()
+        let predecessors = threadIds.compactMap { threadRemoteTails[$0]?.task }
+        let task = Task { @MainActor in
+            for predecessor in predecessors { await predecessor.value }
+            await push(token)
+            for id in threadIds where self.threadRemoteTails[id]?.token == token {
+                self.threadRemoteTails[id] = nil
+            }
+        }
+        for id in threadIds { threadRemoteTails[id] = (token, task) }
+        return task
     }
 
     /// Push one optimistic edit to Gmail, or park it for replay.
@@ -74,7 +95,8 @@ extension MailStore {
     private func applyRemoteThreadChange(_ change: RemoteThreadChange,
                                          client: GmailClient,
                                          accountId: String,
-                                         gmailThreadId: String) async {
+                                         gmailThreadId: String,
+                                         token: UUID) async {
         // An undo can have nothing to send (archive of a thread that had no
         // INBOX); Gmail rejects a modify with no labels.
         guard !change.isEmpty else { return }
@@ -92,6 +114,10 @@ extension MailStore {
         do {
             try await Self.perform(change, on: client, gmailThreadId: gmailThreadId)
             isOffline = false
+            let threadId = "\(accountId):\(gmailThreadId)"
+            await confirmThreadChange(
+                change, accountId: accountId, gmailThreadId: gmailThreadId,
+                rederive: threadRemoteTails[threadId]?.token == token)
         } catch {
             if OfflinePolicy.shouldDefer(error) {
                 isOffline = true
@@ -108,6 +134,21 @@ extension MailStore {
                 await sync(accountId: accountId)
             }
         }
+    }
+
+    /// Gmail took the edit: give the message rows the same labels now. Until
+    /// they have them, any sync that touches this thread derives the old state
+    /// and the star, archive, or read mark flips back until the next pass.
+    /// `rederive` is false while a newer edit of the thread is on its way,
+    /// whose result the message rows do not know yet.
+    private func confirmThreadChange(_ change: RemoteThreadChange, accountId: String,
+                                     gmailThreadId: String, rederive: Bool) async {
+        let changed = (try? await db.write { db in
+            try OptimisticThreadWrite.confirm(
+                db, threadId: "\(accountId):\(gmailThreadId)", accountId: accountId,
+                change: change, rederive: rederive)
+        }) ?? false
+        if changed { scheduleThreadMutationReconciliation() }
     }
 
     private static func perform(_ change: RemoteThreadChange, on client: GmailClient,
@@ -191,10 +232,12 @@ extension MailStore {
             let gmail = client(for: row.accountId)
             var shouldDelete = false
             var shouldRederive = false
+            var sent = false
             do {
                 try await Self.perform(change, on: gmail, gmailThreadId: row.gmailThreadId)
                 isOffline = false
                 shouldDelete = true
+                sent = true
             } catch {
                 switch ThreadOpReplay.replayDisposition(
                     error: error, accountIsKnown: isKnownAccount(row.accountId),
@@ -232,6 +275,13 @@ extension MailStore {
                     guard current?.updatedAt == row.updatedAt else { return false }
                     return try PendingThreadOp.deleteOne(db, key: row.id)
                 }) ?? false
+                if sent {
+                    await confirmThreadChange(
+                        change, accountId: row.accountId,
+                        gmailThreadId: row.gmailThreadId,
+                        rederive: deleted && threadRemoteTails[
+                            "\(row.accountId):\(row.gmailThreadId)"] == nil)
+                }
                 // A row that picked up a new edit mid-flush stays queued; do
                 // not revert the thread under that edit.
                 if deleted, shouldRederive {
@@ -355,10 +405,10 @@ extension MailStore {
         }
         // Bulk remote runs are chained: the calls inside one run are
         // bounded, so without the chain a quick bulk undo could reach Gmail
-        // before the tail of the bulk action it undoes. Single-thread
-        // edits stay independent tasks, as before.
+        // before the tail of the bulk action it undoes. Single-thread edits
+        // wait only for earlier pushes of the same thread.
         let predecessor = bulkRemoteTail
-        bulkRemoteTail = Task {
+        bulkRemoteTail = enqueueRemotePush(for: targets.map(\.id)) { token in
             _ = await predecessor?.value
             if self.isShuttingDown { return }
             switch await persistence.value {
@@ -377,7 +427,8 @@ extension MailStore {
                 break
             }
             guard !isDemo else { return }
-            await self.applyRemoteBulkThreadChange(remote, threads: targets)
+            await self.applyRemoteBulkThreadChange(
+                remote, threads: targets, token: token)
         }
         return edits.map(\.updated)
     }
@@ -431,19 +482,22 @@ extension MailStore {
     /// account. Each thread keeps its own offline queueing, queued-edit
     /// folding, rollback, banner, and resync in `applyRemoteThreadChange`.
     private func applyRemoteBulkThreadChange(_ change: RemoteThreadChange,
-                                             threads: [MailThread]) async {
+                                             threads: [MailThread],
+                                             token: UUID) async {
         await BoundedLanes.run(threads, maxInFlight: Self.bulkRemoteMaxInFlight,
                                lane: { $0.accountId }) { thread in
-            await self.applyRemoteBulkThreadMember(change, thread: thread)
+            await self.applyRemoteBulkThreadMember(change, thread: thread, token: token)
         }
     }
 
     private func applyRemoteBulkThreadMember(_ change: RemoteThreadChange,
-                                             thread: MailThread) async {
+                                             thread: MailThread,
+                                             token: UUID) async {
         guard !isShuttingDown else { return }
         await applyRemoteThreadChange(
             change, client: client(for: thread.accountId),
-            accountId: thread.accountId, gmailThreadId: thread.gmailThreadId)
+            accountId: thread.accountId, gmailThreadId: thread.gmailThreadId,
+            token: token)
     }
 
     /// Re-pin threads under an active unread/read filter so a previously
@@ -484,6 +538,7 @@ extension MailStore {
     /// auto-advance (otherwise the row sticks until async reload, advance
     /// sees it still present, and selection ends up empty).
     private func applyOptimisticThreadUpdate(_ updated: MailThread) {
+        updateOpenedThreadFallback(with: updated)
         let plan = ThreadListOptimistic.plan(leavesCurrentList: threadLeavesCurrentList(updated))
         guard let idx = threads.firstIndex(where: { $0.id == updated.id }) else {
             if plan.effect == .updateInPlace {
@@ -951,13 +1006,16 @@ extension MailStore {
             // Cap full and focused thread would not displace into Priority
             // (not VIP-exempt, older than oldest current Priority row): starring
             // won't visibly hoist it, so skip the scroll/nav hold.
+            let cappedIds = vipAlwaysPins
+                ? prioritySectionIds.filter { !vipThreadIds.contains($0) }
+                : prioritySectionIds
             if let maxCount = PrioritySplit.cap(priorityMaxCount),
-               prioritySectionIds.count >= maxCount {
+               cappedIds.count >= maxCount {
                 let isVIPExempt = vipAlwaysPins && vipThreadIds.contains(focusId)
                 if !isVIPExempt {
                     var oldestPriorityDate: Date?
                     var unresolved = false
-                    for id in prioritySectionIds {
+                    for id in cappedIds {
                         guard let t = threads.first(where: { $0.id == id }) else {
                             unresolved = true
                             break

@@ -81,6 +81,8 @@ enum PrioritySplit {
                           maxCount: Int? = nil) -> (priority: [MailThread], rest: [MailThread]) {
         guard mode != .off else { return ([], threads) }
         let limit = cap(maxCount ?? 0)
+        // Counted apart from `priority.count`: VIP pins do not use up slots.
+        var capped = 0
         var priority: [MailThread] = []
         var rest: [MailThread] = []
         for thread in threads {
@@ -89,8 +91,11 @@ enum PrioritySplit {
                          hiddenCategories: hiddenCategories,
                          newerThan: newerThan) {
                 let isVIPExempt = vipAlwaysPins && vipThreadIds.contains(thread.id)
-                let underCap = limit.map { priority.count < $0 } ?? true
-                if underCap || isVIPExempt {
+                let underCap = limit.map { capped < $0 } ?? true
+                if isVIPExempt {
+                    priority.append(thread)
+                } else if underCap {
+                    capped += 1
                     priority.append(thread)
                 } else {
                     rest.append(thread)

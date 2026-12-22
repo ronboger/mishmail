@@ -111,7 +111,8 @@ actor SyncEngine {
                 UserDefaults.standard.set(Self.windowNothing, forKey: windowKey)
                 UserDefaults.standard.removeObject(
                     forKey: WindowBackfill.listedKey(accountId: accountId))
-                UserDefaults.standard.set(false, forKey: "backfill.starred.\(accountId)")
+                UserDefaults.standard.set(
+                    false, forKey: Self.starredBackfillKey(accountId: accountId))
             }
             try await db.write { [accountId] db in
                 try db.execute(
@@ -130,6 +131,10 @@ actor SyncEngine {
                 try await commitHistoryId(latest)
             } catch GmailError.historyExpired {
                 windowListedThisPass = true
+                // The lost history can hold stars on mail older than the
+                // window, which only the starred listing below finds.
+                UserDefaults.standard.set(
+                    false, forKey: Self.starredBackfillKey(accountId: accountId))
                 let latest = try await fullBackfill(
                     reconcileCached: true, progress: progress)
                 try await commitHistoryId(latest)
@@ -166,11 +171,19 @@ actor SyncEngine {
             UserDefaults.standard.set(syncWindowDays, forKey: windowKey)
             recordWindowListing(complete: batch.listingComplete, progress: progress)
         }
-        let starKey = "backfill.starred.\(accountId)"
+        let starKey = Self.starredBackfillKey(accountId: accountId)
         if !UserDefaults.standard.bool(forKey: starKey) {
-            let batch = try await fetchAll(query: "is:starred", limit: 3000, progress: progress)
+            let batch = try await fetchAll(
+                query: "is:starred", limit: 3000, countsCachedIds: false,
+                collectListedIds: true, progress: progress)
             try await deriveThreads(for: batch.touchedKeys)
-            UserDefaults.standard.set(true, forKey: starKey)
+            try await reconcileStars(
+                listing: .init(ids: batch.listedGmailIds, complete: batch.listingComplete),
+                downloaded: batch.downloadedGmailIds)
+            // Stopped at the cap: the next pass continues the download.
+            if batch.listingComplete {
+                UserDefaults.standard.set(true, forKey: starKey)
+            }
         }
 
         // One-shot repair: older caches can hold a full body with hasAttachment=0
@@ -207,6 +220,31 @@ actor SyncEngine {
             UserDefaults.standard.removeObject(forKey: key)
             progress?("More mail will download on the next sync…")
         }
+    }
+
+    /// UserDefaults key for the all-time starred pass. `v2`: the first version
+    /// marked itself done when it stopped at its cap and never ran again after
+    /// history expired, so every account runs it once more.
+    static func starredBackfillKey(accountId: String) -> String {
+        "backfill.starred.v2.\(accountId)"
+    }
+
+    /// Makes STARRED on cached mail match Gmail's all-time starred listing.
+    private func reconcileStars(listing: SystemLabelReconcile.Listing,
+                                downloaded: Set<String>) async throws {
+        let rows = try await db.read { [accountId] db in
+            try SystemLabelReconcile.starRows(db, accountId: accountId, listed: listing.ids)
+        }
+        let changes = SystemLabelReconcile.starChanges(
+            rows: rows.filter { !downloaded.contains($0.gmailId) }, starred: listing)
+        var changedKeys = Set<String>()
+        for chunk in Self.sqlChunks(changes) {
+            let slice = Array(chunk)
+            changedKeys.formUnion(try await db.write { [accountId] db in
+                try SystemLabelReconcile.apply(db, accountId: accountId, changes: slice)
+            })
+        }
+        try await settleThreads(changedKeys)
     }
 
     /// UserDefaults key for the one-shot has:attachment repair pass.
@@ -524,7 +562,7 @@ actor SyncEngine {
         }
     }
 
-    private static func placeholders(_ count: Int) -> String {
+    static func placeholders(_ count: Int) -> String {
         Array(repeating: "?", count: count).joined(separator: ",")
     }
 
@@ -1421,6 +1459,16 @@ actor SyncEngine {
 
     static func deriveThreads(_ db: Database, for keys: Set<String>, accountId: String,
                              derivationCount: (() -> Void)? = nil) throws {
+        guard !keys.isEmpty else { return }
+        // Edits Gmail has not taken yet (offline, quota). The message rows
+        // do not show them, so without this a sync that touches the thread
+        // would undo the user's star or archive until the replay lands.
+        var queued: [String: RemoteThreadChange] = [:]
+        for op in try PendingThreadOp
+            .filter(Column("accountId") == accountId).fetchAll(db) {
+            queued["\(accountId):\(op.gmailThreadId)"] = op.change
+        }
+
         for chunk in deriveChunks(keys) {
             // Snapshot metadata on the caller's connection/transaction. Fetching
             // it once per bounded chunk avoids two extra SELECTs per thread.
@@ -1433,10 +1481,16 @@ actor SyncEngine {
 
             for threadKey in chunk {
                 let gmailThreadId = String(threadKey.split(separator: ":").last ?? "")
-                let messages = try Message
+                var messages = try Message
                     .filter(Column("threadId") == threadKey)
                     .order(Column("date").desc)
                     .fetchAll(db)
+                if let change = queued[threadKey] {
+                    for i in messages.indices {
+                        messages[i].labelIds = change.applied(toLabelIds: messages[i].labelIds)
+                        messages[i].isUnread = labelIdsContain(messages[i].labelIds, "UNREAD")
+                    }
+                }
                 let existing = existingById[threadKey]
                 derivationCount?()
                 guard let thread = deriveThread(
