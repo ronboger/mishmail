@@ -9,6 +9,10 @@ import Foundation
 ///   the pre-action snapshot no column differs and the row keeps the action.
 /// - The undo restores INBOX only when the thread had it. A thread trashed
 ///   from All Mail, Sent or a search goes back where it was, not to the inbox.
+///
+/// Archive, trash and spam end a snooze: the user dealt with the thread, so
+/// it must leave Snoozed and must not come back to the inbox later. The undo
+/// puts the old wake date back.
 enum ThreadUndo {
     enum Action: Equatable {
         case archive
@@ -34,12 +38,15 @@ enum ThreadUndo {
             // reading-pane dwell timer, and Gmail treats the thread as seen.
             t.inInbox = false
             t.isUnread = false
+            t.snoozeUntil = nil
         case .trash:
             // Keep labelIds and the denormalized flags coherent so search
             // filters on inTrash and labelIds-based UI agree.
             t.applyLabelMutation(add: ["TRASH"], remove: ["INBOX"])
+            t.snoozeUntil = nil
         case .spam:
             t.applyLabelMutation(add: ["SPAM"], remove: ["INBOX"])
+            t.snoozeUntil = nil
         case .notSpam:
             t.applyLabelMutation(add: ["INBOX"], remove: ["SPAM"])
         case .snooze(let until):
@@ -60,9 +67,10 @@ enum ThreadUndo {
 
     // MARK: - Undo
 
-    /// Local undo. `t` must be the post-action copy; `wasInInbox` comes from
-    /// the pre-action snapshot.
-    static func restore(_ action: Action, wasInInbox: Bool, _ t: inout MailThread) {
+    /// Local undo. `t` must be the post-action copy; `wasInInbox` and
+    /// `snoozeUntil` come from the pre-action snapshot.
+    static func restore(_ action: Action, wasInInbox: Bool, snoozeUntil: Date?,
+                        _ t: inout MailThread) {
         let inbox: Set<String> = wasInInbox ? ["INBOX"] : []
         switch action {
         case .archive:
@@ -70,14 +78,18 @@ enum ThreadUndo {
             // Gmail's undo-archive).
             t.inInbox = wasInInbox
             t.isUnread = false
+            t.snoozeUntil = snoozeUntil
         case .trash:
             t.applyLabelMutation(add: inbox, remove: ["TRASH"])
+            t.snoozeUntil = snoozeUntil
         case .spam:
             t.applyLabelMutation(add: inbox, remove: ["SPAM"])
+            t.snoozeUntil = snoozeUntil
         case .notSpam:
             t.applyLabelMutation(add: ["SPAM"], remove: ["INBOX"])
         case .snooze:
-            t.snoozeUntil = nil
+            // Undo of a second snooze goes back to the first date.
+            t.snoozeUntil = snoozeUntil
             t.inInbox = wasInInbox
         }
     }
@@ -115,7 +127,8 @@ enum ThreadUndo {
         var acted = original
         apply(action, &acted)
         var restored = acted
-        restore(action, wasInInbox: original.inInbox, &restored)
+        restore(action, wasInInbox: original.inInbox,
+                snoozeUntil: original.snoozeUntil, &restored)
         return Plan(acted: acted, actRemote: remote(action),
                     restored: restored,
                     undoRemote: undoRemote(action, wasInInbox: original.inInbox))

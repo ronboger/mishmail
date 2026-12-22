@@ -79,7 +79,8 @@ final class SidebarCountsIndexTests: XCTestCase {
                           "got: \(rem)")
             let snooze = try self.explainDetail(db, sql: """
                 SELECT COUNT(*) FROM thread
-                WHERE snoozeUntil IS NOT NULL AND snoozeUntil > ? AND inTrash = 0
+                WHERE snoozeUntil IS NOT NULL AND snoozeUntil > ?
+                  AND inTrash = 0 AND inSpam = 0
                 """, arguments: [Date()])
             XCTAssertTrue(snooze.localizedCaseInsensitiveContains("thread_snoozed_active"),
                           "got: \(snooze)")

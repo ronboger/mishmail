@@ -67,7 +67,7 @@ enum SidebarCounts {
         if thread.isStarred && !thread.inTrash {
             result.insert("starred")
         }
-        if sleeping && !thread.inTrash {
+        if sleeping && !thread.inTrash && !thread.inSpam {
             result.insert("snoozed")
         }
         if thread.inDrafts && !thread.inTrash {
@@ -140,7 +140,7 @@ enum SidebarCounts {
             isStarred = 1 AND inTrash = 0
             """)
         let snoozed = try count(db, account: activeAccount, where: """
-            snoozeUntil IS NOT NULL AND snoozeUntil > ? AND inTrash = 0
+            snoozeUntil IS NOT NULL AND snoozeUntil > ? AND inTrash = 0 AND inSpam = 0
             """, arguments: [now])
         let drafts = try count(db, account: activeAccount, where: """
             inDrafts = 1 AND inTrash = 0
