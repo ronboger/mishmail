@@ -11,6 +11,10 @@ minor versions may still change behavior.
   the automatic suggestions on again.
 - **The scroll bar stays hidden while you type an email.** It appeared on each
   new line. Now it shows only when you scroll.
+- **A conversation no longer moves while it opens.** It was drawn before the
+  height of its newest message was known, and then it moved. Now it appears
+  once, in its final place. The list beside it also stays still: it jumped
+  40 points and back when it was at its top.
 - **A thread no longer opens scrolled past its start.** A short reply stays at
   the end of the conversation, with the earlier messages in view above it. A
   long message still opens at its first line.

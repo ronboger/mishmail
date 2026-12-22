@@ -91,6 +91,11 @@ struct ThreadDetailView: View {
     /// can close a tall card above it. On a fresh open the space would push
     /// the conversation off the top and leave a short reply over a blank pane.
     @State private var reservesReadingSpace = false
+    /// Set while the first body of a fresh open has no height yet. The
+    /// conversation is drawn once, in its final place, instead of being drawn
+    /// around a guess and then moved.
+    @State private var placingMessageId: String?
+    private static let placingTimeout: UInt64 = 300_000_000
     @State private var aiSummary: String?
     /// Identifies the running summary so a late stream cannot write into
     /// the next thread after the user moves on.
@@ -182,6 +187,8 @@ struct ThreadDetailView: View {
         _messageRoles = State(initialValue: roles)
         _expandedMessageIds = State(initialValue: MessageExpandPolicy.initialExpandedIds(
             lastNonDraftId: roles.lastNonDraftId))
+        _placingMessageId = State(initialValue: Self.messageToPlace(
+            in: initialPayload, roles: roles))
         _summaryFingerprint = State(initialValue: ThreadSummaryPolicy.fingerprint(
             subject: thread.subject, messages: initialPayload.messages))
         _summaryEligible = State(initialValue: ThreadSummaryPolicy.isWorthSummarizing(initialPayload.messages))
@@ -310,6 +317,7 @@ struct ThreadDetailView: View {
                 }
                 .scrollTargetLayout()
                 .padding(.vertical)
+                .opacity(placingMessageId == nil ? 1 : 0)
                 }
             }
             // Stable top anchor for reading; inline reply uses one-shot bottom
@@ -318,6 +326,11 @@ struct ThreadDetailView: View {
             .modifier(ScrollOffsetDisarmModifier(armed: autoPinInlineScroll && inlineComposeActive) { oldY, newY in
                 noteScrollOffsetChange(from: oldY, to: newY)
             })
+            .task(id: placingMessageId) {
+                guard placingMessageId != nil else { return }
+                try? await Task.sleep(nanoseconds: Self.placingTimeout)
+                if !Task.isCancelled { placingMessageId = nil }
+            }
             .task(id: thread.id) {
                 detailLoadGeneration &+= 1
                 let loadGeneration = detailLoadGeneration
@@ -545,6 +558,15 @@ struct ThreadDetailView: View {
         }
     }
 
+    private static func messageToPlace(in payload: ThreadDetailPayload,
+                                       roles: ThreadMessageRoles) -> String? {
+        let newest = payload.messages.first { $0.id == roles.lastNonDraftId }
+        return HTMLBodyRenderPolicy.messageToPlace(
+            newest: newest,
+            prep: newest.flatMap { payload.bodyPrepByMessageId[$0.id] },
+            hasKnownHeight: HTMLBodyHeightCacheStore.hasHeight)
+    }
+
     private enum InlineScrollRestore: Equatable {
         case unset
         case threadTop
@@ -590,6 +612,9 @@ struct ThreadDetailView: View {
                         blockTarget = BlockTarget(email: email, thread: nil)
                     },
                     onNeedBody: { loadBodyIfNeeded(id: message.id) },
+                    onBodyRevealed: {
+                        if placingMessageId == message.id { placingMessageId = nil }
+                    },
                     onBodySettled: {
                         armNeighborPrerenderIfNeeded()
                         guard inlineComposeActive, autoPinInlineScroll,
@@ -975,7 +1000,12 @@ struct ThreadDetailView: View {
         // Newest sent + draft cards arrive hydrated; seed so we don't
         // re-query. Shared with refreshMessages' empty→full path.
         bodyLoadAttempted.formUnion(ThreadRefresh.initialBodyLoadSeedIds(in: loaded))
+        // Seeded by `init`: that body can be on screen already.
+        let isFirstPaint = messages.isEmpty
         messages = loaded
+        if isFirstPaint {
+            placingMessageId = Self.messageToPlace(in: payload, roles: messageRoles)
+        }
         attachmentsByMessageId = payload.attachmentsByMessageId
         bodyPrepByMessageId = payload.bodyPrepByMessageId
         threadAttachments = ThreadRefresh.threadAttachments(in: payload)
@@ -1544,6 +1574,7 @@ struct MessageCard: View {
     /// Parent loads the body when a collapsed header-only card expands.
     let onNeedBody: () -> Void
     /// Parent arms neighbor HTML pre-render after this card's body settles.
+    let onBodyRevealed: () -> Void
     let onBodySettled: () -> Void
     /// Parent shows the Gmail-style unsubscribe confirm for this message.
     let onUnsubscribe: () -> Void
@@ -1628,6 +1659,7 @@ struct MessageCard: View {
          onReply: @escaping () -> Void,
          onBlockSender: @escaping (String) -> Void = { _ in },
          onNeedBody: @escaping () -> Void = {},
+         onBodyRevealed: @escaping () -> Void = {},
          onBodySettled: @escaping () -> Void = {},
          onUnsubscribe: @escaping () -> Void = {},
          onNeedUnsubscribeHeaders: @escaping () -> Void = {}) {
@@ -1644,6 +1676,7 @@ struct MessageCard: View {
         self.onReply = onReply
         self.onBlockSender = onBlockSender
         self.onNeedBody = onNeedBody
+        self.onBodyRevealed = onBodyRevealed
         self.onBodySettled = onBodySettled
         self.onUnsubscribe = onUnsubscribe
         self.onNeedUnsubscribeHeaders = onNeedUnsubscribeHeaders
@@ -1925,6 +1958,7 @@ struct MessageCard: View {
                             allowRemoteImages: allowRemoteImages,
                             fontScale: fontScale,
                             height: $htmlHeight,
+                            onRevealed: onBodyRevealed,
                             onSettled: onBodySettled)
 
                     }
@@ -2682,6 +2716,8 @@ struct HTMLBodyView: NSViewRepresentable {
     let allowRemoteImages: Bool
     var fontScale: Double = 1.0
     @Binding var height: CGFloat
+    /// Fired when the body becomes visible at its measured height.
+    var onRevealed: (() -> Void)? = nil
     /// Fired once the first stable height for the current document is known
     /// (ResizeObserver settle). Used to arm neighbor pre-renders.
     var onSettled: (() -> Void)? = nil
@@ -2722,6 +2758,7 @@ struct HTMLBodyView: NSViewRepresentable {
         }
         container.wantsLayer = true
         context.coordinator.container = container
+        context.coordinator.onRevealed = onRevealed
         context.coordinator.onSettled = onSettled
 
         let heightBinding = _height
@@ -2761,6 +2798,7 @@ struct HTMLBodyView: NSViewRepresentable {
 
     func updateNSView(_ container: NSView, context: Context) {
         context.coordinator.container = container
+        context.coordinator.onRevealed = onRevealed
         context.coordinator.onSettled = onSettled
         // Refresh the binding callback even when the document identity did not
         // change. Capture the Binding only — capturing `self` retains `html`.
@@ -2804,6 +2842,7 @@ struct HTMLBodyView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var loadedKey: HTMLBodyLoadKey?
         var setHeight: ((CGFloat) -> Void)?
+        var onRevealed: (() -> Void)?
         var onSettled: (() -> Void)?
         weak var container: NSView?
         private(set) var current: PassthroughWebView?
@@ -3024,6 +3063,7 @@ struct HTMLBodyView: NSViewRepresentable {
             loadToken = UUID()
             loadedKey = nil
             setHeight = nil
+            onRevealed = nil
             onSettled = nil
             acceptsHeightReports = false
             navigationGate.reset()
@@ -3146,6 +3186,8 @@ struct HTMLBodyView: NSViewRepresentable {
             let next = incoming ?? current
             guard let next else { return }
             pendingReveal = false
+            // Next turn: this runs inside a layout pass.
+            DispatchQueue.main.async { [weak self] in self?.onRevealed?() }
 
             let previous = (next === incoming) ? current : nil
             if next.superview == nil {

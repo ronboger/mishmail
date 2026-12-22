@@ -47,6 +47,11 @@ struct HTMLBodyHeightCache {
         return entry.height
     }
 
+    /// Any height for this message, whatever the variant or width.
+    func hasHeight(messageId: String) -> Bool {
+        entries.contains { $0.key.hasPrefix(messageId + ":") }
+    }
+
     mutating func store(_ height: CGFloat, width: CGFloat, for key: String) {
         guard height > 0, width > 0 else { return }
         entries.removeAll { $0.matches(key, width: width) }
@@ -67,6 +72,12 @@ enum HTMLBodyHeightCacheStore {
         lock.lock()
         defer { lock.unlock() }
         return cache.height(for: key.poolKey, width: width)
+    }
+
+    static func hasHeight(messageId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.hasHeight(messageId: messageId)
     }
 
     static func store(_ height: CGFloat, for key: HTMLBodyLoadKey, width: CGFloat) {
@@ -223,6 +234,21 @@ enum HTMLBodyRenderPolicy {
 
     static func requiresExplicitLoad(byteCount: Int, userApproved: Bool) -> Bool {
         !userApproved && byteCount > maximumAutomaticBytes
+    }
+
+    /// The message whose unknown body height decides where the conversation
+    /// lands on open. Until WebKit reports it, the cards sit in the wrong
+    /// place. Nil when the first frame is already right: plain text, a body
+    /// that waits for a click, or a height we know.
+    static func messageToPlace(newest: Message?, prep: MessageHTMLPrep?,
+                               hasKnownHeight: (String) -> Bool) -> String? {
+        guard let newest, newest.bodyHTML?.isEmpty == false, let prep,
+              prep.textHead == nil,
+              !requiresExplicitLoad(
+                byteCount: prep.htmlHead == nil ? prep.htmlBytes : prep.htmlHeadBytes,
+                userApproved: false),
+              !hasKnownHeight(newest.id) else { return nil }
+        return newest.id
     }
 
     /// Clicking "show quoted text" is an explicit request for the full body,

@@ -93,6 +93,15 @@ final class ThreadScrollHold {
             if current === document { break }
             view = current.superview
         }
+        // SwiftUI can write its own older offset back after it resizes the
+        // document, with no frame change left to correct it.
+        let clip = scrollView.contentView
+        clip.postsBoundsChangedNotifications = true
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clip, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.correct() }
+            })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSScrollView.willStartLiveScrollNotification,
             object: scrollView, queue: nil) { [weak self] _ in

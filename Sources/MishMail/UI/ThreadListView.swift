@@ -442,7 +442,6 @@ struct ThreadListView: View {
             // (NSTableView keeps the selected row visible after re-partition).
             ScrollViewReader { proxy in
             ThreadSelectionList(
-                topMargin: 40 * fontScale,
                 onSelect: { store.selectFromList($0) }
             ) {
                 ThreadListSections(
@@ -558,14 +557,11 @@ struct ThreadListView: View {
 /// times and `ThreadListSections` / `ThreadListView` bodies zero times.
 private struct ThreadSelectionList<Content: View>: View {
     @EnvironmentObject private var listFocus: ListFocusState
-    let topMargin: CGFloat
     let onSelect: (String?) -> Void
     let content: Content
 
-    init(topMargin: CGFloat,
-         onSelect: @escaping (String?) -> Void,
+    init(onSelect: @escaping (String?) -> Void,
          @ViewBuilder content: () -> Content) {
-        self.topMargin = topMargin
         self.onSelect = onSelect
         self.content = content()
     }
@@ -576,8 +572,9 @@ private struct ThreadSelectionList<Content: View>: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        // Matching air above the first group.
-        .contentMargins(.top, topMargin, for: .scrollContent)
+        // No `.contentMargins(.top, …)`: SwiftUI writes it to the scroll
+        // view's `contentInsets`, AppKit's titlebar pass resets those to zero,
+        // and a list at its top jumped down and back on every update.
     }
 }
 
