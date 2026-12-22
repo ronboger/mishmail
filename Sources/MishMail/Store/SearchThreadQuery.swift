@@ -24,6 +24,8 @@ enum SearchThreadQuery {
         /// Send-as addresses per account, for `from:me` / `to:me`. The
         /// account's own address needs no entry.
         var ownAliases: [String: [String]] = [:]
+        /// Threads Gmail returned for this same query (`ServerSearchMatches`).
+        var gmailMatchIds: [String] = []
     }
 
     /// Threads matching `search`, without ORDER BY / LIMIT.
@@ -240,10 +242,68 @@ enum SearchThreadQuery {
 
     /// One window of results. Search always ranks by newest message
     /// (`lastDate`), with `id` as the tie-break.
+    ///
+    /// Gmail's matches come from a second read by primary key. Folded into
+    /// the first as `… OR id IN (…)` they would cost it its indexes.
     static func fetch(search: String, db: Database, context: Context,
                       limit: Int) throws -> [MailThread] {
-        try request(search: search, db: db, context: context)
+        let gmail = try gmailMatches(search: search, db: db, context: context)
+        // Gmail applied the operators the local filter must ignore, so its
+        // answer replaces the local one.
+        if !context.gmailMatchIds.isEmpty,
+           !SearchQuery.parse(search).unsupported.isEmpty {
+            return Array(gmail.sorted(by: newestFirst).prefix(limit))
+        }
+        let local = try request(search: search, db: db, context: context)
             .order(Column("lastDate").desc, Column("id").desc)
             .limit(limit).fetchAll(db)
+        return merge(local: local, gmail: gmail, limit: limit)
+    }
+
+    // MARK: - Gmail's matches
+
+    /// Bound ids per statement, well under SQLite's variable limit.
+    private static let idChunk = 500
+
+    /// The threads behind `gmailMatchIds` that still belong in this list.
+    /// Words, people, dates and labels are Gmail's decision. Account scope,
+    /// trash/spam and the state a triage action changes are checked here, so
+    /// a thread the user trashes or archives does not come back.
+    private static func gmailMatches(search: String, db: Database,
+                                     context: Context) throws -> [MailThread] {
+        guard !context.gmailMatchIds.isEmpty else { return [] }
+        let parsed = SearchQuery.parse(search)
+        let keepIds = Set(context.keepIds), starKeepIds = Set(context.starKeepIds)
+        let ids = context.gmailMatchIds
+        var rows: [MailThread] = []
+        for start in stride(from: 0, to: ids.count, by: idChunk) {
+            let chunk = Array(ids[start..<min(start + idChunk, ids.count)])
+            rows += try MailThread.filter(chunk.contains(Column("id"))).fetchAll(db)
+        }
+        return rows.filter { t in
+            if let accountId = context.accountId, t.accountId != accountId { return false }
+            if let unread = parsed.unread, t.isUnread != unread, !keepIds.contains(t.id) {
+                return false
+            }
+            if parsed.starred, !t.isStarred, !starKeepIds.contains(t.id) { return false }
+            return parsed.includesLocation(inTrash: t.inTrash, inSpam: t.inSpam)
+                && parsed.includesMailboxes(
+                    inInbox: t.inInbox, inSent: t.inSent, inDrafts: t.inDrafts)
+        }
+    }
+
+    /// Both lists as one, newest first, without duplicates. Gmail's matches
+    /// are often older than a full window of local ones, so they take their
+    /// places first and the oldest local rows give way.
+    static func merge(local: [MailThread], gmail: [MailThread], limit: Int) -> [MailThread] {
+        let localIds = Set(local.map(\.id))
+        let extra = gmail.filter { !localIds.contains($0.id) }
+            .sorted(by: newestFirst).prefix(limit)
+        guard !extra.isEmpty else { return local }
+        return (local.prefix(limit - extra.count) + extra).sorted(by: newestFirst)
+    }
+
+    private static func newestFirst(_ a: MailThread, _ b: MailThread) -> Bool {
+        a.lastDate != b.lastDate ? a.lastDate > b.lastDate : a.id > b.id
     }
 }

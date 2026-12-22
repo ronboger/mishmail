@@ -2644,6 +2644,9 @@ struct ComposeRequest: Identifiable {
         let keepIds = Array(readStateKeepIds)
         let starKeepIds = Array(starStateKeepIds)
         let allLabels = labelsByAccount.values.flatMap { $0 }
+        // A new or cleared query drops what Gmail returned for the old one.
+        if let matches = serverSearchMatches, matches.query != search { serverSearchMatches = nil }
+        let gmailMatchIds = serverSearchMatches?.ids ?? []
         let ownAliases = Dictionary(grouping: sendIdentities, by: \.accountId)
             .mapValues { $0.map(\.email) }
         let savedViewsSnapshot = savedViews
@@ -2720,10 +2723,10 @@ struct ComposeRequest: Identifiable {
                         let context = SearchThreadQuery.Context(
                             labels: allLabels, keepIds: keepIds,
                             starKeepIds: starKeepIds, accountId: activeAccount,
-                            ownAliases: ownAliases)
+                            ownAliases: ownAliases, gmailMatchIds: gmailMatchIds)
                         return try SearchThreadQuery.fetch(
                             search: search, db: db, context: context,
-                            limit: fetchLimit)
+                            limit: windowLimit)
                     } else {
                         var q = MailStore.baseQuery(for: view, savedViews: savedViewsSnapshot,
                                                     labels: allLabels, keepIds: keepIds, starKeepIds: starKeepIds)
@@ -3006,15 +3009,18 @@ struct ComposeRequest: Identifiable {
 
     private var serverSearchTask: Task<Void, Never>?
     var serverSearching: Bool { serverSearchTask != nil }
+    /// What the last "Search all of Gmail" found, while its query is on screen.
+    private var serverSearchMatches: ServerSearchMatches?
 
     /// See `SearchHint`.
     var searchHint: String? {
-        SearchHint.text(for: committedSearch, hasGmailMatches: false)
+        SearchHint.text(for: committedSearch, hasGmailMatches: serverSearchMatches != nil)
     }
 
     /// Local search only covers cached mail (within the sync window). This
     /// pulls matching messages straight from Gmail so a search can reach older
-    /// mail, then reloads. Gmail's query syntax matches the app's operators, so
+    /// mail, then reloads with those threads added to the local matches
+    /// (`ServerSearchMatches`). Gmail's query syntax matches the app's operators, so
     /// the raw search text is passed through as the query.
     func searchAllGmail() {
         let query = committedSearch.trimmingCharacters(in: .whitespaces)
@@ -3025,8 +3031,12 @@ struct ComposeRequest: Identifiable {
                 endSyncStatus(progress)
                 serverSearchTask = nil
             }
-            _ = await pullServerSearchMatches(query: query)
+            let found = await pullServerSearchMatches(query: query, limitPerAccount: true)
             guard !Task.isCancelled, !isShuttingDown else { return }
+            serverSearchMatches = ServerSearchMatches.recording(
+                found, query: query,
+                search: committedSearch.trimmingCharacters(in: .whitespaces),
+                current: serverSearchMatches)
             reloadThreads()
             rebuildContacts()
         }
@@ -3039,8 +3049,11 @@ struct ComposeRequest: Identifiable {
     /// No-ops in demo mode. Per-account errors set `lastError` and continue so
     /// one bad token doesn't hide hits from other accounts. Used by MCP
     /// `search_threads` when the local FTS window has nothing for a query.
+    /// `limitPerAccount`: return up to `limit` ids for each account, so the
+    /// first account's hits do not push out the others'.
     @discardableResult
-    func pullServerSearchMatches(query: String, limit: Int = 50) async -> [String] {
+    func pullServerSearchMatches(query: String, limit: Int = 50,
+                                 limitPerAccount: Bool = false) async -> [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isShuttingDown, !q.isEmpty, !demoMode else { return [] }
         let targets = activeAccountId.map { [$0] } ?? accounts.map(\.id)
@@ -3062,7 +3075,7 @@ struct ComposeRequest: Identifiable {
                 if !Task.isCancelled { lastError = error.localizedDescription }
             }
         }
-        return Array(ordered.prefix(max(limit, 0)))
+        return limitPerAccount ? ordered : Array(ordered.prefix(max(limit, 0)))
     }
 
     /// Layers the full FilterChips set onto a thread query. Shared by the live

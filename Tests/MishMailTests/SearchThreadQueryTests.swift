@@ -499,6 +499,85 @@ final class SearchThreadQueryTests: XCTestCase {
         }
     }
 
+    // MARK: - Search all of Gmail
+
+    /// Gmail matched the body, which the local index does not have.
+    func testGmailMatchesJoinTheLocalOnes() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", subject: "Invoice", messages: [Msg(date: Self.day(2026, 7, 3))])
+            try seed(db, "t2", subject: "Hello", messages: [Msg(date: Self.day(2026, 7, 5))])
+            try seed(db, "t3", account: Self.otherAccount, subject: "Hi",
+                     messages: [Msg(date: Self.day(2026, 7, 1))])
+            try seed(db, "t4", subject: "Lunch")
+        }
+        let found = ["a:t2", "b:t3", "a:t1", "a:missing"]
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "invoice"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "invoice", .init(gmailMatchIds: found)),
+                           ["a:t2", "a:t1", "b:t3"])
+            XCTAssertEqual(
+                try ids(db, "invoice", .init(accountId: Self.account, gmailMatchIds: found)),
+                ["a:t2", "a:t1"])
+        }
+    }
+
+    func testGmailMatchesRespectTrashSpamAndTriage() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", labelIds: "TRASH")
+            try seed(db, "t2", labelIds: "SPAM")
+            try seed(db, "t3", labelIds: "Label_1")
+            try seed(db, "t4", labelIds: "INBOX", isUnread: true)
+        }
+        let found = ["a:t1", "a:t2", "a:t3", "a:t4"]
+        try q.read { db in
+            func run(_ search: String, keep: [String] = []) throws -> [String] {
+                try ids(db, search, .init(keepIds: keep, gmailMatchIds: found)).sorted()
+            }
+            XCTAssertEqual(try run("zzz"), ["a:t3", "a:t4"])
+            XCTAssertEqual(try run("zzz in:trash"), ["a:t1"])
+            XCTAssertEqual(try run("zzz in:spam"), ["a:t2"])
+            XCTAssertEqual(try run("zzz in:anywhere"), found)
+            XCTAssertEqual(try run("zzz in:inbox"), ["a:t4"])
+            XCTAssertEqual(try run("zzz is:unread"), ["a:t4"])
+            XCTAssertEqual(try run("zzz is:unread", keep: ["a:t3"]), ["a:t3", "a:t4"])
+        }
+    }
+
+    /// The local filter ignores `larger:`, so once Gmail answered, only its
+    /// matches are results.
+    func testGmailMatchesReplaceLocalOnesForAGmailOnlyOperator() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", subject: "Invoice small")
+            try seed(db, "t2", subject: "Invoice big")
+        }
+        try q.read { db in
+            let context = SearchThreadQuery.Context(gmailMatchIds: ["a:t2"])
+            XCTAssertEqual(try ids(db, "invoice larger:5M", context), ["a:t2"])
+            XCTAssertEqual(try ids(db, "larger:5M", context), ["a:t2"])
+        }
+    }
+
+    /// A full window of newer local matches must not cut Gmail's older ones,
+    /// and many ids must not pass SQLite's variable limit.
+    func testGmailMatchesSurviveAFullWindowAndManyIds() throws {
+        let q = try makeDB()
+        try q.write { db in
+            for i in 0..<20 {
+                try seed(db, "n\(i)", subject: "Report", messages: [Msg(date: Self.day(2026, 7, 10))])
+            }
+            try seed(db, "old", subject: "Hello", messages: [Msg(date: Self.day(2020, 1, 1))])
+        }
+        let found = (0..<40_000).map { "a:x\($0)" } + ["a:old"]
+        try q.read { db in
+            let got = try ids(db, "report", .init(gmailMatchIds: found), limit: 10)
+            XCTAssertEqual(got.count, 10)
+            XCTAssertEqual(got.last, "a:old")
+        }
+    }
+
     // MARK: - Query plans
 
     /// Every operator reads its table through an index: no full scan of
