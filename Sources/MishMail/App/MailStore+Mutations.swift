@@ -629,33 +629,12 @@ extension MailStore {
     /// deliberately do nothing; selection stays on the still-listed row.
     private func advanceForPriorityUnstar(_ targets: [MailThread]) {
         guard selectedView == .inbox, !prioritySectionIds.isEmpty else { return }
-        let modeRaw = UserDefaults.standard.string(forKey: "priorityMode")
-        let mode = PrioritySplit.Mode(rawValue: modeRaw ?? "") ?? .starred
-        guard mode != .off else { return }
-        // Match ThreadListView @AppStorage: key absent means true; bool(forKey:)
-        // alone would default to false when the key is missing.
-        let vipAlwaysPins: Bool = {
-            if UserDefaults.standard.object(forKey: "vipAlwaysPins") == nil {
-                return true
-            }
-            return UserDefaults.standard.bool(forKey: "vipAlwaysPins")
-        }()
-        // Match ThreadListView @AppStorage default 7; integer(forKey:) is 0 when absent.
-        let priorityWindowDays: Int = {
-            if UserDefaults.standard.object(forKey: "priorityWindowDays") == nil {
-                return 7
-            }
-            return UserDefaults.standard.integer(forKey: "priorityWindowDays")
-        }()
-        let newerThan = PrioritySplit.cutoff(days: priorityWindowDays)
-
+        let settings = PrioritySplit.Settings.stored()
         let leaving = PrioritySectionAdvance.idsLeavingSection(
             targets: targets,
             sectionIds: Set(prioritySectionIds),
-            mode: mode,
-            vipThreadIds: vipThreadIds,
-            vipAlwaysPins: vipAlwaysPins,
-            newerThan: newerThan)
+            mode: settings.mode,
+            newerThan: settings.newerThan)
         guard !leaving.isEmpty else { return }
 
         let destinations = PrioritySectionAdvance.destinations(
@@ -1035,9 +1014,8 @@ extension MailStore {
     /// section (no re-partition).
     private func captureStarNavAnchor(starredIds: Set<String>) {
         guard selectedView == .inbox else { return }
-        let modeRaw = UserDefaults.standard.string(forKey: "priorityMode")
-        let mode = PrioritySplit.Mode(rawValue: modeRaw ?? "") ?? .starred
-        guard mode != .off else { return }
+        let settings = PrioritySplit.Settings.stored()
+        guard settings.mode != .off else { return }
         guard !displayOrder.isEmpty else { return }
         guard let focusId = selectedThreadId, starredIds.contains(focusId)
         else { return }
@@ -1046,61 +1024,23 @@ extension MailStore {
         // Starring an old thread outside the Priority window does not hoist
         // it, so a scroll/nav hold would freeze the viewport for nothing.
         if let focused = threads.first(where: { $0.id == focusId }) {
-            let vipAlwaysPins: Bool = {
-                if UserDefaults.standard.object(forKey: "vipAlwaysPins") == nil {
-                    return true
-                }
-                return UserDefaults.standard.bool(forKey: "vipAlwaysPins")
-            }()
-            let priorityWindowDays: Int = {
-                if UserDefaults.standard.object(forKey: "priorityWindowDays") == nil {
-                    return 7
-                }
-                return UserDefaults.standard.integer(forKey: "priorityWindowDays")
-            }()
-            let priorityMaxCount: Int = {
-                if UserDefaults.standard.object(forKey: "priorityMaxCount") == nil {
-                    return 10
-                }
-                return UserDefaults.standard.integer(forKey: "priorityMaxCount")
-            }()
             var starred = focused
             starred.isStarred = true
-            if !PrioritySplit.qualifies(
-                starred, mode: mode,
-                vipThreadIds: vipThreadIds,
-                vipAlwaysPins: vipAlwaysPins,
+            if !PrioritySplit.pinsAsStarred(
+                starred, mode: settings.mode,
                 hiddenCategories: effectiveCategoryHide,
-                newerThan: PrioritySplit.cutoff(days: priorityWindowDays)
-            ) {
+                newerThan: settings.newerThan) {
                 return
             }
-            // Cap full and focused thread would not displace into Priority
-            // (not VIP-exempt, older than oldest current Priority row): starring
-            // won't visibly hoist it, so skip the scroll/nav hold.
-            let cappedIds = vipAlwaysPins
-                ? prioritySectionIds.filter { !vipThreadIds.contains($0) }
-                : prioritySectionIds
-            if let maxCount = PrioritySplit.cap(priorityMaxCount),
-               cappedIds.count >= maxCount {
-                let isVIPExempt = vipAlwaysPins && vipThreadIds.contains(focusId)
-                if !isVIPExempt {
-                    var oldestPriorityDate: Date?
-                    var unresolved = false
-                    for id in cappedIds {
-                        guard let t = threads.first(where: { $0.id == id }) else {
-                            unresolved = true
-                            break
-                        }
-                        if oldestPriorityDate == nil || t.lastDate < oldestPriorityDate! {
-                            oldestPriorityDate = t.lastDate
-                        }
-                    }
-                    if !unresolved,
-                       let oldest = oldestPriorityDate,
-                       focused.lastDate < oldest {
-                        return
-                    }
+            // Section full and the focused thread is older than its oldest row:
+            // starring won't visibly pin it, so skip the scroll/nav hold.
+            if let maxCount = PrioritySplit.cap(settings.maxCount),
+               prioritySectionIds.count >= maxCount {
+                let pinned = Set(prioritySectionIds)
+                let dates = threads.filter { pinned.contains($0.id) }.map(\.lastDate)
+                if dates.count == pinned.count, let oldest = dates.min(),
+                   focused.lastDate < oldest {
+                    return
                 }
             }
         }

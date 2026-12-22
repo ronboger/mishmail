@@ -1043,8 +1043,10 @@ struct AppearanceSettings: View {
     @AppStorage("vipAlwaysPins") private var vipAlwaysPins = true
     /// Days of recency for Priority hoist; 0 = all starred. Default 7.
     @AppStorage("priorityWindowDays") private var priorityWindowDays = 7
-    /// Cap on Priority section size; 0 = no limit. Default 10.
+    /// Limit of the Starred section; 0 = no limit. Default 10.
     @AppStorage("priorityMaxCount") private var priorityMaxCount = 10
+    /// Limit of the VIP section; 0 = no limit. Default 5.
+    @AppStorage("vipMaxCount") private var vipMaxCount = 5
     @AppStorage(ThreadOpenStyle.storageKey) private var threadOpenStyleRaw =
         ThreadOpenStyle.fullWindow.rawValue
     /// Default `.ask` preserves privacy (no open-tracking until opt-in).
@@ -1093,34 +1095,37 @@ struct AppearanceSettings: View {
                 }
 
                 Section {
-                    Picker("Priority section in Inbox", selection: $priorityModeRaw) {
+                    Picker("Pin to the top of Inbox", selection: $priorityModeRaw) {
                         ForEach(PrioritySplit.Mode.allCases, id: \.rawValue) { mode in
                             Text(mode.title).tag(mode.rawValue)
                         }
                     }
                     if priorityMode == .starred || priorityMode == .starredImportant {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Toggle("Also pin mail from VIP senders", isOn: $vipAlwaysPins)
-                            Text("VIP mail joins the Priority section even when it isn't \(priorityMode == .starred ? "starred" : "starred or important").")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        Picker("Only pin recent mail", selection: $priorityWindowDays) {
+                        Picker("Pin starred mail from", selection: $priorityWindowDays) {
                             Text("Last 3 days").tag(3)
                             Text("Last 7 days").tag(7)
                             Text("Last 14 days").tag(14)
                             Text("Last 30 days").tag(30)
                             Text("All starred").tag(0)
                         }
-                        Picker("Pin at most", selection: $priorityMaxCount) {
+                        Picker("Starred: show at most", selection: $priorityMaxCount) {
                             Text("5 conversations").tag(5)
                             Text("10 conversations").tag(10)
                             Text("25 conversations").tag(25)
                             Text("No limit").tag(0)
                         }
+                        Toggle("Show a VIP section", isOn: $vipAlwaysPins)
+                    }
+                    if priorityMode == .vips || (priorityMode != .off && vipAlwaysPins) {
+                        Picker("VIP: show at most", selection: $vipMaxCount) {
+                            Text("3 conversations").tag(3)
+                            Text("5 conversations").tag(5)
+                            Text("10 conversations").tag(10)
+                            Text("No limit").tag(0)
+                        }
                     }
                 } footer: {
-                    Text("What pins to the top of the Inbox. VIPs only is the tightest — just mail from your VIP senders. Starred is what you've hand-picked; Starred + Important adds everything Gmail predicts matters, which can be a lot. Older starred mail stays in its place in the date list instead of pinning. When more qualify, only the newest pin; the rest stay in the date list. Archived starred mail never pins. The Starred mailbox always lists everything you starred.")
+                    Text("Starred and VIP mail each have a section above the rest of the Inbox. A starred conversation from a VIP is in Starred. Starred + Important adds everything Gmail predicts matters, which can be a lot. When more mail qualifies, only the newest is in the section; the rest stays in its place by date. Archived starred mail never pins. The Starred mailbox always lists everything you starred.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
@@ -1137,7 +1142,7 @@ struct AppearanceSettings: View {
                 } header: {
                     Text("VIP senders")
                 } footer: {
-                    Text("New mail from these addresses pins to Priority the moment it arrives. You can also click a sender name in a message, or right-click any thread → Add sender to VIPs.")
+                    Text("New mail from these addresses goes to the VIP section the moment it arrives. You can also click a sender name in a message, or right-click any thread → Add sender to VIPs.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 

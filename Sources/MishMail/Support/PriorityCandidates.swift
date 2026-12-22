@@ -54,21 +54,6 @@ enum PriorityCandidates {
             .limit(fetchLimit(maxCount: maxCount))
     }
 
-    /// Cut `candidates` (newest first) to the pin cap, not counting VIP pins.
-    /// Applied after the fetch because VIP membership is not in SQL: with the
-    /// cap in the query, starred VIP mail took slots the section never charges
-    /// for, and fewer stars pinned than the setting allows.
-    static func capped(_ candidates: [MailThread], maxCount: Int,
-                       exempt: Set<String>) -> [MailThread] {
-        guard let limit = PrioritySplit.cap(maxCount) else { return candidates }
-        var used = 0
-        return candidates.filter { thread in
-            if exempt.contains(thread.id) { return true }
-            used += 1
-            return used <= limit
-        }
-    }
-
     /// Union `candidates` into `page` by thread id. Page rows win on conflict.
     /// Output stays sorted newest-first by the same key as the list query
     /// (`areInListOrder` is true when the first thread should appear before

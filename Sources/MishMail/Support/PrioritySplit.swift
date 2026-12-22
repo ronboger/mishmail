@@ -1,10 +1,10 @@
 import Foundation
 
-/// Splits a thread list into the pinned Priority section and everything
-/// else, preserving the incoming (date-sorted) order. What qualifies is a
-/// user choice: VIP senders only, starred only (a tight, hand-picked
-/// section), or starred plus Gmail's IMPORTANT label (Gmail's own priority
-/// prediction — broader). No local AI either way.
+/// Splits the Inbox into two pinned sections, Starred and VIP, and everything
+/// else, preserving the incoming (date-sorted) order. What pins is a user
+/// choice: VIP senders only, starred only (a tight, hand-picked section), or
+/// starred plus Gmail's IMPORTANT label (Gmail's own priority prediction —
+/// broader). No local AI either way.
 enum PrioritySplit {
     enum Mode: String, CaseIterable {
         case off
@@ -34,77 +34,94 @@ enum PrioritySplit {
         raw > 0 ? raw : nil
     }
 
-    /// - Parameter hiddenCategories: effective category-hide set (CATEGORY_* ids).
-    ///   Manually starred threads always hoist into Priority regardless of this
-    ///   set. Only the IMPORTANT-only hoist (`.starredImportant` mode, not
-    ///   starred) is suppressed when the thread sits in a hidden category —
-    ///   those threads still pin through `CategoryHide` chronologically.
-    ///   VIP pins are unaffected — VIPs are people.
-    /// - Parameter newerThan: when non-nil, star / IMPORTANT qualification also
-    ///   requires `thread.lastDate >= newerThan`. VIP pins via `vipAlwaysPins`
-    ///   ignore the window. `.off` and `.vips` ignore it entirely.
-    static func qualifies(_ thread: MailThread, mode: Mode,
-                          vipThreadIds: Set<String> = [],
-                          vipAlwaysPins: Bool = true,
-                          hiddenCategories: Set<String> = [],
-                          newerThan: Date? = nil) -> Bool {
-        let isVIP = vipThreadIds.contains(thread.id)
-        switch mode {
-        case .off: return false
-        case .vips:
-            return isVIP
-        case .starred:
-            if vipAlwaysPins && isVIP { return true }
-            guard thread.isStarred else { return false }
-            return isWithinWindow(thread, newerThan: newerThan)
-        case .starredImportant:
-            if vipAlwaysPins && isVIP { return true }
-            if thread.isStarred {
-                return isWithinWindow(thread, newerThan: newerThan)
-            }
-            guard thread.labels.contains("IMPORTANT") else { return false }
-            guard !isInHiddenCategory(thread, hide: hiddenCategories) else { return false }
-            return isWithinWindow(thread, newerThan: newerThan)
+    /// The user's choices, as Settings stores them. An absent key means the
+    /// same default as the `@AppStorage` declarations.
+    struct Settings: Equatable {
+        var mode: Mode = .starred
+        var vipAlwaysPins = true
+        /// 0 = no recency window.
+        var windowDays = 7
+        /// 0 = no limit.
+        var maxCount = 10
+        /// 0 = no limit.
+        var vipMaxCount = 5
+
+        var showsVIPs: Bool { mode == .vips || (mode != .off && vipAlwaysPins) }
+        var newerThan: Date? { PrioritySplit.cutoff(days: windowDays) }
+
+        static func stored(in defaults: UserDefaults = .standard) -> Settings {
+            var s = Settings()
+            s.mode = defaults.string(forKey: "priorityMode").flatMap(Mode.init) ?? s.mode
+            s.vipAlwaysPins = defaults.object(forKey: "vipAlwaysPins") as? Bool ?? s.vipAlwaysPins
+            s.windowDays = defaults.object(forKey: "priorityWindowDays") as? Int ?? s.windowDays
+            s.maxCount = defaults.object(forKey: "priorityMaxCount") as? Int ?? s.maxCount
+            s.vipMaxCount = defaults.object(forKey: "vipMaxCount") as? Int ?? s.vipMaxCount
+            return s
         }
     }
 
-    /// - Parameter maxCount: when non-nil and `> 0`, at most that many
-    ///   non-VIP-exempt threads enter Priority (newest first; input is
-    ///   date-sorted). VIP pins via `vipAlwaysPins` never consume the cap
-    ///   and may push the section past `maxCount` — VIPs are people.
-    ///   `qualifies` is cap-agnostic; the limit is applied only here.
-    static func partition(_ threads: [MailThread], mode: Mode,
-                          vipThreadIds: Set<String> = [],
-                          vipAlwaysPins: Bool = true,
-                          hiddenCategories: Set<String> = [],
-                          newerThan: Date? = nil,
-                          maxCount: Int? = nil) -> (priority: [MailThread], rest: [MailThread]) {
-        guard mode != .off else { return ([], threads) }
-        let limit = cap(maxCount ?? 0)
-        // Counted apart from `priority.count`: VIP pins do not use up slots.
-        var capped = 0
-        var priority: [MailThread] = []
+    /// Whether a thread belongs in the Starred section, before its limit.
+    /// Who sent it does not matter here: VIP mail has a section of its own.
+    ///
+    /// - Parameter hiddenCategories: effective category-hide set (CATEGORY_* ids).
+    ///   Manually starred threads always pin regardless of this set. Only the
+    ///   IMPORTANT-only pin (`.starredImportant` mode, not starred) is
+    ///   suppressed when the thread sits in a hidden category.
+    /// - Parameter newerThan: when non-nil, also requires
+    ///   `thread.lastDate >= newerThan`.
+    static func pinsAsStarred(_ thread: MailThread, mode: Mode,
+                              hiddenCategories: Set<String> = [],
+                              newerThan: Date? = nil) -> Bool {
+        switch mode {
+        case .off, .vips:
+            return false
+        case .starred:
+            return thread.isStarred && isWithinWindow(thread, newerThan: newerThan)
+        case .starredImportant:
+            guard isWithinWindow(thread, newerThan: newerThan) else { return false }
+            if thread.isStarred { return true }
+            return thread.labels.contains("IMPORTANT")
+                && !isInHiddenCategory(thread, hide: hiddenCategories)
+        }
+    }
+
+    struct Sections {
+        var starred: [MailThread] = []
+        var vip: [MailThread] = []
+        /// VIP threads over the limit. They are also in `rest`, at their date.
+        var vipOverflow = 0
         var rest: [MailThread] = []
+    }
+
+    /// Each thread lands in exactly one section. A starred thread from a VIP is
+    /// Starred; it is VIP only when the Starred section does not take it (over
+    /// the limit, or outside the recency window). The recency window and hidden
+    /// categories do not apply to VIPs — VIPs are people.
+    static func sections(_ threads: [MailThread], settings: Settings,
+                         vipThreadIds: Set<String> = [],
+                         hiddenCategories: Set<String> = [],
+                         newerThan: Date? = nil) -> Sections {
+        guard settings.mode != .off else { return Sections(rest: threads) }
+        let starLimit = cap(settings.maxCount) ?? .max
+        let vipLimit = cap(settings.vipMaxCount) ?? .max
+        var out = Sections()
         for thread in threads {
-            if qualifies(thread, mode: mode, vipThreadIds: vipThreadIds,
-                         vipAlwaysPins: vipAlwaysPins,
-                         hiddenCategories: hiddenCategories,
-                         newerThan: newerThan) {
-                let isVIPExempt = vipAlwaysPins && vipThreadIds.contains(thread.id)
-                let underCap = limit.map { capped < $0 } ?? true
-                if isVIPExempt {
-                    priority.append(thread)
-                } else if underCap {
-                    capped += 1
-                    priority.append(thread)
+            if out.starred.count < starLimit,
+               pinsAsStarred(thread, mode: settings.mode,
+                             hiddenCategories: hiddenCategories, newerThan: newerThan) {
+                out.starred.append(thread)
+            } else if settings.showsVIPs, vipThreadIds.contains(thread.id) {
+                if out.vip.count < vipLimit {
+                    out.vip.append(thread)
                 } else {
-                    rest.append(thread)
+                    out.vipOverflow += 1
+                    out.rest.append(thread)
                 }
             } else {
-                rest.append(thread)
+                out.rest.append(thread)
             }
         }
-        return (priority, rest)
+        return out
     }
 
     /// `nil` window means no recency filter.

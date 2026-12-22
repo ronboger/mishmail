@@ -2682,27 +2682,8 @@ struct ComposeRequest: Identifiable {
         // not only the fixed promo/social tab split.
         let inboxHideCategories = inboxBadgeHideCategories
         // Priority candidate fetch (inbox only): snapshot settings on MainActor.
-        // Defaults match ThreadListView @AppStorage (starred / 7 days / 10).
-        let priorityMode: PrioritySplit.Mode = {
-            let raw = UserDefaults.standard.string(forKey: "priorityMode")
-            return PrioritySplit.Mode(rawValue: raw ?? "") ?? .starred
-        }()
-        let priorityWindowDays: Int = {
-            if UserDefaults.standard.object(forKey: "priorityWindowDays") == nil {
-                return 7
-            }
-            return UserDefaults.standard.integer(forKey: "priorityWindowDays")
-        }()
-        let priorityMaxCount: Int = {
-            if UserDefaults.standard.object(forKey: "priorityMaxCount") == nil {
-                return 10
-            }
-            return UserDefaults.standard.integer(forKey: "priorityMaxCount")
-        }()
+        let priority = PrioritySplit.Settings.stored()
         let priorityHiddenCategories = chips.category.hide
-        // Same default as ThreadListView's @AppStorage: absent means on.
-        let vipAlwaysPins = UserDefaults.standard.object(forKey: "vipAlwaysPins") == nil
-            || UserDefaults.standard.bool(forKey: "vipAlwaysPins")
         let openedId = openedThreadId
         let pool = db
 
@@ -2768,19 +2749,14 @@ struct ComposeRequest: Identifiable {
                 // the page window still pin. hasMore stays on the original probe.
                 var listPage = page
                 if search.isEmpty, view == .inbox,
-                   priorityMode == .starred || priorityMode == .starredImportant,
                    let base = listRequest,
                    let candReq = PriorityCandidates.request(
-                       base, mode: priorityMode,
+                       base, mode: priority.mode,
                        hiddenCategories: priorityHiddenCategories,
-                       newerThan: PrioritySplit.cutoff(days: priorityWindowDays),
+                       newerThan: priority.newerThan,
+                       maxCount: priority.maxCount,
                        inboundSort: inboundSort) {
-                    let found = try candReq.fetchAll(db)
-                    let candidates = PriorityCandidates.capped(
-                        found, maxCount: priorityMaxCount,
-                        exempt: vipAlwaysPins
-                            ? MailStore.computeVIPThreadIds(threads: found, activeVIP: activeVIP)
-                            : [])
+                    let candidates = try candReq.fetchAll(db)
                     listPage = PriorityCandidates.merge(
                         page: page, candidates: candidates, inboundSort: inboundSort)
                 }

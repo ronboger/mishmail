@@ -43,13 +43,24 @@ struct ThreadListView: View {
     @AppStorage("vipAlwaysPins") private var vipAlwaysPins = true
     /// 0 = all starred; default 7 = only pin threads from the last week.
     @AppStorage("priorityWindowDays") private var priorityWindowDays = 7
-    /// Cap on Priority section size; 0 = no limit. Default 10.
+    /// Limit of the Starred section; 0 = no limit. Default 10.
     @AppStorage("priorityMaxCount") private var priorityMaxCount = 10
+    /// Limit of the VIP section; 0 = no limit. Default 5.
+    @AppStorage("vipMaxCount") private var vipMaxCount = 5
+    /// "Show more" in the VIP header.
+    @State private var showsAllVIPs = false
+
+    private var prioritySettings: PrioritySplit.Settings {
+        .init(mode: PrioritySplit.Mode(rawValue: priorityModeRaw) ?? .starred,
+              vipAlwaysPins: vipAlwaysPins, windowDays: priorityWindowDays,
+              maxCount: priorityMaxCount,
+              vipMaxCount: showsAllVIPs ? 0 : vipMaxCount)
+    }
 
     private var groupBy: GroupBy { GroupBy(rawValue: groupByRaw) ?? .date }
 
     private var groupedThreadCount: Int {
-        grouped.reduce(0) { $0 + $1.1.count }
+        grouped.reduce(0) { $0 + $1.threads.count }
     }
 
     /// Compared with the view's opening chips (which include a saved
@@ -129,7 +140,7 @@ struct ThreadListView: View {
     }
 
     /// Cached grouping — rebuilt only when inputs change, not every body pass.
-    @State private var grouped: [(String, [MailThread])] = []
+    @State private var grouped: [ThreadListSection] = []
     @State private var flatDisplayOrder: [String] = []
     /// Per-thread display strings and sorted label chips, cached alongside
     /// `grouped`. Their inputs (thread fields, labelsByAccount) are already
@@ -153,8 +164,6 @@ struct ThreadListView: View {
     /// body must re-run.
     @State private var layoutGeneration = 0
 
-    private static let prioritySection = "Priority"
-
     /// Labels view: sections the user folded shut. Keyboard nav skips them.
     @State private var collapsedLabels: Set<String> = []
 
@@ -172,10 +181,7 @@ struct ThreadListView: View {
         var vipThreadIds: Set<String>
         var selectedView: MailboxView
         var groupByRaw: String
-        var priorityModeRaw: String
-        var vipAlwaysPins: Bool
-        var priorityWindowDays: Int
-        var priorityMaxCount: Int
+        var priority: PrioritySplit.Settings
         var collapsedLabels: Set<String>
         // groups() reads these — without them the cached sections go stale
         // (aiCategory grouping, Labels view after rename/reorder).
@@ -197,10 +203,7 @@ struct ThreadListView: View {
             vipThreadIds: store.vipThreadIds,
             selectedView: store.selectedView,
             groupByRaw: groupByRaw,
-            priorityModeRaw: priorityModeRaw,
-            vipAlwaysPins: vipAlwaysPins,
-            priorityWindowDays: priorityWindowDays,
-            priorityMaxCount: priorityMaxCount,
+            priority: prioritySettings,
             collapsedLabels: collapsedLabels,
             aiCategories: store.aiCategories,
             labelsByAccount: store.labelsByAccount,
@@ -259,26 +262,37 @@ struct ThreadListView: View {
             }
             rowDisplay = display
             rowDisplaySource = source
-            let mode = PrioritySplit.Mode(rawValue: priorityModeRaw) ?? .starred
-            let (priority, rest) = PrioritySplit.partition(
-                visibleThreads,
-                mode: store.selectedView == .inbox ? mode : .off,
+            var settings = prioritySettings
+            if store.selectedView != .inbox { settings.mode = .off }
+            let split = PrioritySplit.sections(
+                visibleThreads, settings: settings,
                 vipThreadIds: store.vipThreadIds,
-                vipAlwaysPins: vipAlwaysPins,
                 hiddenCategories: store.effectiveCategoryHide,
-                newerThan: PrioritySplit.cutoff(days: priorityWindowDays),
-                maxCount: PrioritySplit.cap(priorityMaxCount))
-            var out: [(String, [MailThread])] = []
-            if !priority.isEmpty { out.append((Self.prioritySection, priority)) }
-            out += groups(rest)
+                newerThan: settings.newerThan)
+            var out: [ThreadListSection] = []
+            if !split.starred.isEmpty {
+                out.append(.init(kind: .starred, title: settings.mode == .starredImportant
+                                    ? "Starred and Important" : "Starred",
+                                 threads: split.starred))
+            }
+            if !split.vip.isEmpty {
+                let foldable = showsAllVIPs && vipMaxCount > 0 && split.vip.count > vipMaxCount
+                out.append(.init(kind: .vip(hidden: split.vipOverflow, foldable: foldable),
+                                 title: "VIP", threads: split.vip))
+            }
+            let hasPins = !out.isEmpty
+            for (index, group) in groups(split.rest).enumerated() {
+                out.append(.init(kind: .group(afterPins: hasPins && index == 0),
+                                 title: group.0, threads: group.1))
+            }
             grouped = out
             layoutGeneration &+= 1
-            flatDisplayOrder = out.flatMap { isCollapsed($0.0) ? [] : $0.1.map(\.id) }
+            flatDisplayOrder = out.flatMap { isCollapsed($0.title) ? [] : $0.threads.map(\.id) }
             // prioritySectionIds drives unstar auto-advance within the section.
             // Both write-backs below are no-ops when nothing changed, so a
             // layout pass can't republish the store and loop back here.
             store.updateDisplayOrder(flatDisplayOrder,
-                                     prioritySectionIds: priority.map(\.id))
+                                     prioritySectionIds: split.starred.map(\.id))
             // Superhuman-style: land with the top row already selected
             // (highlight only — never opens) so ↩ opens it right away.
             store.autoSelectTopThread()
@@ -290,7 +304,7 @@ struct ThreadListView: View {
             if let proxy = scrollProxy,
                let holdId = store.consumeStarScrollHold() {
                 let selectedId = store.selectedThreadId
-                let priorityIds = Set(priority.map(\.id))
+                let priorityIds = Set(split.starred.map(\.id))
                 if StarNavAnchor.shouldRestoreScrollHold(
                     holdId: holdId,
                     selectedId: selectedId,
@@ -441,7 +455,8 @@ struct ThreadListView: View {
                             if collapsedLabels.contains(title) { collapsedLabels.remove(title) }
                             else { collapsedLabels.insert(title) }
                         }
-                    }
+                    },
+                    onToggleVIPs: { showsAllVIPs.toggle() }
                 )
             }
             .onAppear { recomputeLayout(scrollProxy: proxy) }
@@ -566,20 +581,52 @@ private struct ThreadSelectionList<Content: View>: View {
     }
 }
 
-/// Trailing link in the Priority header while more mail is starred than the
-/// section holds (the pin cap, the recency window, archived stars). Its own
+/// One section of the list.
+struct ThreadListSection: Identifiable {
+    enum Kind: Equatable {
+        case starred
+        /// `hidden`: VIP threads over the limit. `foldable`: "Show more" is on.
+        case vip(hidden: Int, foldable: Bool)
+        /// `afterPins`: the first group below the pinned sections.
+        case group(afterPins: Bool)
+    }
+    let kind: Kind
+    let title: String
+    let threads: [MailThread]
+
+    /// Not the title alone: grouping by Starred also makes a "Starred" group.
+    var id: String {
+        switch kind {
+        case .starred: return "pin.starred"
+        case .vip: return "pin.vip"
+        case .group: return "group." + title
+        }
+    }
+
+    var isPinned: Bool {
+        if case .group = kind { return false }
+        return true
+    }
+}
+
+/// Count and link in the Starred header while more mail is starred than the
+/// section holds (the limit, the recency window, archived stars). Its own
 /// view so a sidebar count change does not rebuild the rows.
-private struct AllStarredLink: View {
+private struct StarredHeaderCount: View {
     @Environment(MailStore.self) private var store
     let shownCount: Int
 
     var body: some View {
         let total = store.unreadCounts["starred"] ?? 0
         if shownCount > 0, total > shownCount {
-            Button("All \(total) starred") { store.goTo(.starred) }
+            Text("\(shownCount) of \(total)")
+                .fontWeight(.regular).monospacedDigit()
+            Spacer(minLength: 8)
+            Button("See all") { store.goTo(.starred) }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.notionAccent)
-                .help("\(shownCount) of \(total) starred conversations are pinned here. Open Starred to see them all.")
+                .help("\(shownCount) of \(total) starred conversations are here. Open Starred to see them all.")
+                .accessibilityLabel("See all \(total) starred conversations")
                 .accessibilityIdentifier("allStarredLink")
         }
     }
@@ -595,13 +642,12 @@ private struct AllStarredLink: View {
 private struct ThreadListSections: View, Equatable {
     @Environment(MailStore.self) private var store
     @AppStorage("fontScale") private var fontScale = 1.0
-    let grouped: [(String, [MailThread])]
+    let grouped: [ThreadListSection]
     let rowDisplay: [String: ThreadRowDisplay]
     let layoutGeneration: Int
     let collapsedLabels: Set<String>
     let onToggleCollapsed: (String) -> Void
-
-    private static let prioritySection = "Priority"
+    let onToggleVIPs: () -> Void
 
     // `grouped` and `rowDisplay` only change inside a layout pass, which
     // bumps `layoutGeneration`. The closure mutates the parent's @State
@@ -616,10 +662,11 @@ private struct ThreadListSections: View, Equatable {
     }
 
     var body: some View {
-        ForEach(grouped, id: \.0) { title, threads in
+        ForEach(grouped) { section in
+            if section.kind == .group(afterPins: true) { restDivider }
             Section {
-                if !isCollapsed(title) {
-                ForEach(threads) { thread in
+                if !isCollapsed(section.title) {
+                ForEach(section.threads) { thread in
                     ThreadListRow(
                         thread: thread,
                         display: rowDisplay[thread.id]
@@ -633,18 +680,25 @@ private struct ThreadListSections: View, Equatable {
                 // line while scrolling. Secondary gray adapts to the
                 // theme and sets headers clearly apart from thread text.
                 if store.selectedView == .labels {
-                    labelSectionHeader(title, count: threads.count)
+                    labelSectionHeader(section.title, count: section.threads.count)
                 } else {
-                HStack(spacing: 4) {
-                    if title == Self.prioritySection {
+                HStack(spacing: 5) {
+                    switch section.kind {
+                    case .starred:
                         Image(systemName: "star.fill")
                             .font(.system(size: 9 * fontScale))
                             .foregroundStyle(.orange)
-                    }
-                    Text(title)
-                    if title == Self.prioritySection {
-                        Spacer(minLength: 8)
-                        AllStarredLink(shownCount: threads.count { $0.isStarred })
+                        Text(section.title)
+                        StarredHeaderCount(shownCount: section.threads.count { $0.isStarred })
+                    case .vip(let hidden, let foldable):
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 9 * fontScale))
+                            .foregroundStyle(Color.notionAccent)
+                        Text(section.title)
+                        vipHeaderDetail(shown: section.threads.count,
+                                        hidden: hidden, foldable: foldable)
+                    case .group:
+                        Text(section.title)
                     }
                 }
                 .font(.system(size: 12 * fontScale, weight: .semibold))
@@ -652,8 +706,9 @@ private struct ThreadListSections: View, Equatable {
                 }
             } footer: {
                 // The air lives AFTER each group, so every gap between
-                // groups is this exact height.
-                Color.clear.frame(height: 40 * fontScale)
+                // groups is this exact height. The pinned sections sit
+                // closer together; the divider sets off the rest.
+                Color.clear.frame(height: (section.isPinned ? 18 : 40) * fontScale)
             }
         }
         if store.hasMoreThreads || store.isLoadingMore {
@@ -682,6 +737,38 @@ private struct ThreadListSections: View, Equatable {
                 // Near-end auto-load so deep scroll feels continuous.
                 .onAppear { store.loadMoreThreads() }
             }
+        }
+    }
+
+    /// Where the pinned sections end and the Inbox by date begins.
+    private var restDivider: some View {
+        Text("Everything else")
+            .font(.system(size: 12 * fontScale, weight: .semibold))
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Color.primary.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: PMRadius.sm))
+            .listRowSeparator(.hidden)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("restDivider")
+    }
+
+    @ViewBuilder
+    private func vipHeaderDetail(shown: Int, hidden: Int, foldable: Bool) -> some View {
+        if hidden > 0 || foldable {
+            if hidden > 0 {
+                Text("\(shown) of \(shown + hidden)")
+                    .fontWeight(.regular).monospacedDigit()
+            }
+            Spacer(minLength: 8)
+            Button(hidden > 0 ? "Show \(hidden) more" : "Show fewer", action: onToggleVIPs)
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.notionAccent)
+                .help(hidden > 0
+                      ? "The other VIP conversations are in their place by date."
+                      : "Show only the newest VIP conversations here.")
+                .accessibilityIdentifier("toggleVIPs")
         }
     }
 

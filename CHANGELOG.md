@@ -6,6 +6,13 @@ minor versions may still change behavior.
 
 ## [Unreleased]
 
+- **A thread no longer opens scrolled past its start.** A short reply stays at
+  the end of the conversation, with the earlier messages in view above it. A
+  long message still opens at its first line.
+- **Starred and VIP are separate sections in the Inbox.** Starred never shows
+  more than its limit, and its header says how many of all your stars are
+  there. VIP has its own limit (5 by default) and a "Show more" link. A divider
+  marks where the rest of the Inbox starts.
 - **A signed-out account stays visible.** A bar above the list names each
   account that needs sign-in, with a "Sign in" button, until you sign in.
 - **A click on a notification opens its conversation**, also when the window is

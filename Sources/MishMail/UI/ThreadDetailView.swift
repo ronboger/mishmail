@@ -87,6 +87,10 @@ struct ThreadDetailView: View {
     @State private var scrollAnchor = ThreadScrollAnchor()
     /// Keeps the card being read in place while cards around it resize.
     @State private var scrollHold = ThreadScrollHold()
+    /// Space below the open card is only needed once the user opens one: that
+    /// can close a tall card above it. On a fresh open the space would push
+    /// the conversation off the top and leave a short reply over a blank pane.
+    @State private var reservesReadingSpace = false
     @State private var aiSummary: String?
     /// Identifies the running summary so a late stream cannot write into
     /// the next thread after the user moves on.
@@ -326,6 +330,7 @@ struct ThreadDetailView: View {
                 cidPrepByMessageId = [:]
                 cidResolveAttempted = []
                 loadRemoteImagesForThread = false
+                reservesReadingSpace = false
                 neighborPrerenderArmed = false
                 unsubscribeTarget = nil
                 blockTarget = nil
@@ -533,6 +538,10 @@ struct ThreadDetailView: View {
             withTransaction(t) {
                 proxy.scrollTo(id, anchor: .top)
             }
+            // The scroll stops at the end of the content, so a short message
+            // keeps the conversation above it in view. A long one still has to
+            // reach the top when its body reports its height.
+            scrollHold.holdAtTop(id)
         }
     }
 
@@ -572,7 +581,10 @@ struct ThreadDetailView: View {
                     expandPolicy: messageExpandPolicy,
                     expandedMessageIds: $expandedMessageIds,
                     loadImagesForThread: $loadRemoteImagesForThread,
-                    onWillToggle: { scrollHold.hold(message.id) },
+                    onWillToggle: {
+                        reservesReadingSpace = true
+                        scrollHold.hold(message.id)
+                    },
                     onReply: { onReply(message) },
                     onBlockSender: { email in
                         blockTarget = BlockTarget(email: email, thread: nil)
@@ -604,7 +616,8 @@ struct ThreadDetailView: View {
     /// still on its way counts too: without the space the closing card pulls
     /// the scroll range in, and the clicked one jumps until the body lands.
     private var readingReserveMessageId: String? {
-        guard messages.count > 1, !inlineComposeActive else { return nil }
+        guard reservesReadingSpace, messages.count > 1,
+              !inlineComposeActive else { return nil }
         return messages.last {
             expandedMessageIds.contains($0.id)
                 && ($0.bodyHTML?.isEmpty == false || Self.needsBodyLoad($0))

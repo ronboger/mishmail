@@ -62,15 +62,14 @@ final class PrioritySectionAdvanceTests: XCTestCase {
 
     // MARK: - idsLeavingSection
 
-    func testVIPWithAlwaysPinsDoesNotLeaveSection() {
+    func testStarredVIPLeavesTheStarredSection() {
+        // It moves to the VIP section, so focus goes to the next star.
         let vip = thread("vip", starred: true)
         let leaving = PrioritySectionAdvance.idsLeavingSection(
             targets: [vip],
             sectionIds: [vip.id],
-            mode: .starred,
-            vipThreadIds: [vip.id],
-            vipAlwaysPins: true)
-        XCTAssertTrue(leaving.isEmpty)
+            mode: .starred)
+        XCTAssertEqual(leaving, [vip.id])
     }
 
     func testImportantLabeledDoesNotLeaveUnderStarredImportant() {
@@ -78,9 +77,7 @@ final class PrioritySectionAdvanceTests: XCTestCase {
         let leaving = PrioritySectionAdvance.idsLeavingSection(
             targets: [important],
             sectionIds: [important.id],
-            mode: .starredImportant,
-            vipThreadIds: [],
-            vipAlwaysPins: true)
+            mode: .starredImportant)
         XCTAssertTrue(leaving.isEmpty)
     }
 
@@ -88,9 +85,7 @@ final class PrioritySectionAdvanceTests: XCTestCase {
         let leaving = PrioritySectionAdvance.idsLeavingSection(
             targets: [a],
             sectionIds: [a.id],
-            mode: .off,
-            vipThreadIds: [],
-            vipAlwaysPins: true)
+            mode: .off)
         XCTAssertTrue(leaving.isEmpty)
     }
 
@@ -100,9 +95,7 @@ final class PrioritySectionAdvanceTests: XCTestCase {
         let leaving = PrioritySectionAdvance.idsLeavingSection(
             targets: [outside],
             sectionIds: sectionIds,
-            mode: .starred,
-            vipThreadIds: [],
-            vipAlwaysPins: true)
+            mode: .starred)
         XCTAssertTrue(leaving.isEmpty)
     }
 
@@ -110,9 +103,7 @@ final class PrioritySectionAdvanceTests: XCTestCase {
         let leaving = PrioritySectionAdvance.idsLeavingSection(
             targets: [b],
             sectionIds: sectionIds,
-            mode: .starred,
-            vipThreadIds: [],
-            vipAlwaysPins: true)
+            mode: .starred)
         XCTAssertEqual(leaving, [b.id])
     }
 

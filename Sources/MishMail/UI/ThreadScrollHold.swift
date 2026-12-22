@@ -63,6 +63,13 @@ final class ThreadScrollHold {
         hold(at: Position(messageId: id, offsetY: max(card.minY, card.coveredTop)))
     }
 
+    /// Bring the card to the top of the viewport, or as near as the content
+    /// allows, and keep doing so while its body loads.
+    func holdAtTop(_ id: String) {
+        guard let card = geometry(of: id) else { return release() }
+        hold(at: Position(messageId: id, offsetY: card.coveredTop))
+    }
+
     func holdTopVisible() {
         guard let position = topVisiblePosition() else { return release() }
         hold(at: position)
