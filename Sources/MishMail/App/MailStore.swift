@@ -2723,12 +2723,13 @@ struct ComposeRequest: Identifiable {
                             limit: fetchLimit)
                     } else {
                         var q = MailStore.baseQuery(for: view, savedViews: savedViewsSnapshot,
-                                                    keepIds: keepIds, starKeepIds: starKeepIds)
+                                                    labels: allLabels, keepIds: keepIds, starKeepIds: starKeepIds)
                         if chips.showArchived || chips.showSent {
                             // Widen from inbox-only before layering the other chips.
                             q = MailStore.widen(q, for: view, archived: chips.showArchived, sent: chips.showSent)
                         }
-                        q = MailStore.applyChips(q, chips, keepIds: keepIds, starKeepIds: starKeepIds)
+                        q = MailStore.applyChips(q, chips, labels: allLabels,
+                                             keepIds: keepIds, starKeepIds: starKeepIds)
                         if let activeAccount { q = q.filter(Column("accountId") == activeAccount) }
                         let inbound = MailStore.usesInboundSort(for: view)
                         inboundSort = inbound
@@ -2927,6 +2928,7 @@ struct ComposeRequest: Identifiable {
         let activeAccount = activeAccountId
         let keepIds = Array(readStateKeepIds)
         let starKeepIds = Array(starStateKeepIds)
+        let allLabels = labelsByAccount.values.flatMap { $0 }
         let savedViewsSnapshot = savedViews
         let activeVIP = activeVIPEmails
         let pool = db
@@ -2942,11 +2944,12 @@ struct ComposeRequest: Identifiable {
             ) {
                 try await pool.read { db -> (page: [MailThread], hasMore: Bool) in
                     var q = MailStore.baseQuery(for: view, savedViews: savedViewsSnapshot,
-                                                keepIds: keepIds, starKeepIds: starKeepIds)
+                                                labels: allLabels, keepIds: keepIds, starKeepIds: starKeepIds)
                     if chips.showArchived || chips.showSent {
                         q = MailStore.widen(q, for: view, archived: chips.showArchived, sent: chips.showSent)
                     }
-                    q = MailStore.applyChips(q, chips, keepIds: keepIds, starKeepIds: starKeepIds)
+                    q = MailStore.applyChips(q, chips, labels: allLabels,
+                                             keepIds: keepIds, starKeepIds: starKeepIds)
                     if let activeAccount { q = q.filter(Column("accountId") == activeAccount) }
                     let inbound = MailStore.usesInboundSort(for: view)
                     q = q.filter(sql: ThreadListPaging.olderThanSQL(inboundSort: inbound),
@@ -3063,8 +3066,11 @@ struct ComposeRequest: Identifiable {
     /// unread-only filter), so the row doesn't vanish under your cursor.
     /// `starKeepIds` are the same idea for star-gated membership: just-unstarred
     /// threads under category hide / starred-only filters.
+    /// `labels` are every account's labels: the label chip holds a bare Gmail
+    /// id, which must not match another account's label with the same id.
     // nonisolated: pure query builder — safe to call from DatabasePool.read.
     nonisolated static func applyChips(_ query: QueryInterfaceRequest<MailThread>, _ chips: FilterChips,
+                           labels: [LabelRow],
                            keepIds: [String] = [],
                            starKeepIds: [String] = []) -> QueryInterfaceRequest<MailThread> {
         var q = query
@@ -3097,7 +3103,11 @@ struct ComposeRequest: Identifiable {
         if chips.unreadOnly { q = q.filter(Column("isUnread") == true || keepIds.contains(Column("id"))) }
         if chips.readOnly { q = q.filter(Column("isUnread") == false || keepIds.contains(Column("id"))) }
         if let labelId = chips.labelId {
-            if chips.labelExclude {
+            let known = AccountLabel.matching(
+                chipLabelId: labelId, name: chips.labelName, in: labels)
+            if !known.isEmpty {
+                q = AccountLabel.filter(q, anyOf: known, exclude: chips.labelExclude)
+            } else if chips.labelExclude {
                 if labelId.hasPrefix("Label_") {
                     q = q.filter(sql: """
                         NOT EXISTS (SELECT 1 FROM thread_label
@@ -3159,6 +3169,7 @@ struct ComposeRequest: Identifiable {
     }
 
     nonisolated private static func baseQuery(for view: MailboxView, savedViews: [SavedView],
+                                  labels: [LabelRow],
                                   keepIds: [String] = [],
                                   starKeepIds: [String] = []) -> QueryInterfaceRequest<MailThread> {
         var q = MailThread.all()
@@ -3222,7 +3233,8 @@ struct ComposeRequest: Identifiable {
                     q = q.filter(Column("isStarred") == true
                                  || starKeepIds.contains(Column("id")))
                 }
-                q = applyChips(q, chips, keepIds: keepIds, starKeepIds: starKeepIds)
+                q = applyChips(q, chips, labels: labels,
+                               keepIds: keepIds, starKeepIds: starKeepIds)
                 break
             }
             // Legacy path: views built in the ViewEditor form (structured fields).

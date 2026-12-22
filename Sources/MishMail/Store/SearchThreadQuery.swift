@@ -72,14 +72,17 @@ enum SearchThreadQuery {
             q = q.filter(Column("lastDate") < before)
         }
         for name in parsed.labels {
-            // A label name resolves to Gmail label ids (it can exist on
-            // several accounts); unknown names fall back to the raw
-            // token uppercased, which covers system labels (STARRED…).
-            var ids = context.labels
-                .filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
-                .map(\.gmailLabelId)
-            if ids.isEmpty { ids = [name.uppercased()] }
-            q = filter(q, matchingLabelIds: ids, starKeepIds: context.starKeepIds)
+            // A label name resolves to (account, label id) pairs: it can
+            // exist on several accounts, and an id means nothing outside its
+            // own. Unknown names fall back to the raw token uppercased, which
+            // covers system labels (STARRED…).
+            let labels = AccountLabel.named(name, in: context.labels)
+            if labels.isEmpty {
+                q = filter(q, matchingLabelIds: [name.uppercased()],
+                           starKeepIds: context.starKeepIds)
+            } else {
+                q = AccountLabel.filter(q, anyOf: labels)
+            }
         }
         if parsed.hasAttachment { q = q.filter(Column("hasAttachment") == true) }
         // Gmail search excludes trash/spam unless in:trash / in:spam /

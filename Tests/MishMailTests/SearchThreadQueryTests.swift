@@ -289,6 +289,52 @@ final class SearchThreadQueryTests: XCTestCase {
         }
     }
 
+    /// Both accounts have a `Label_1`; only account A calls it Work.
+    func testLabelDoesNotMatchTheSameIdInAnotherAccount() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", userLabels: ["Label_1"])
+            try seed(db, "t2", account: Self.otherAccount, userLabels: ["Label_1"])
+            try seed(db, "t3", account: Self.otherAccount, userLabels: ["Label_5"])
+        }
+        let work = label("Work", "Label_1")
+        let travel = label("Travel", "Label_1", account: Self.otherAccount)
+        let otherWork = label("work", "Label_5", account: Self.otherAccount)
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "label:work", .init(labels: [work, travel])), ["a:t1"])
+            XCTAssertEqual(try ids(db, "label:travel", .init(labels: [work, travel])), ["b:t2"])
+            // The same name in both accounts matches both, each by its own id.
+            XCTAssertEqual(
+                try ids(db, "label:work", .init(labels: [work, travel, otherWork])).sorted(),
+                ["a:t1", "b:t3"])
+        }
+    }
+
+    /// The unified Labels chip: a bare id plus the name on the chip.
+    func testLabelChipMatchesTheAccountThatOwnsTheName() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", userLabels: ["Label_1"])
+            try seed(db, "t2", account: Self.otherAccount, userLabels: ["Label_1"])
+            try seed(db, "t3")
+        }
+        let rows = [label("Work", "Label_1"),
+                    label("Travel", "Label_1", account: Self.otherAccount)]
+        func chip(_ name: String?, exclude: Bool = false) throws -> [String] {
+            let pairs = AccountLabel.matching(chipLabelId: "Label_1", name: name, in: rows)
+            return try q.read { db in
+                try AccountLabel.filter(MailThread.all(), anyOf: pairs, exclude: exclude)
+                    .fetchAll(db).map(\.id).sorted()
+            }
+        }
+        XCTAssertEqual(try chip("Work"), ["a:t1"])
+        XCTAssertEqual(try chip("Travel"), ["b:t2"])
+        XCTAssertEqual(try chip("Work", exclude: true), ["a:t3", "b:t2"])
+        // Renamed since the view was saved: the id is all that is left.
+        XCTAssertEqual(try chip("Old name"), ["a:t1", "b:t2"])
+        XCTAssertTrue(AccountLabel.matching(chipLabelId: "SENT", name: "Sent", in: rows).isEmpty)
+    }
+
     func testUnknownLabelNameFallsBackToSystemLabel() throws {
         let q = try makeDB()
         try q.write { db in
