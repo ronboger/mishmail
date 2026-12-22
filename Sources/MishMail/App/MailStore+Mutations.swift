@@ -700,6 +700,8 @@ extension MailStore {
                 return true
             }
             return !parsed.includesLocation(inTrash: t.inTrash, inSpam: t.inSpam)
+                || !parsed.includesMailboxes(
+                    inInbox: t.inInbox, inSent: t.inSent, inDrafts: t.inDrafts)
         }
         if t.inTrash {
             if case .trash = selectedView { return false }

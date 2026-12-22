@@ -20,10 +20,26 @@ struct AccountLabel: Hashable {
         return (named.isEmpty ? sameId : named).map(AccountLabel.init(row:))
     }
 
-    /// The labels `label:<name>` stands for, in every account.
+    /// The labels `label:<name>` stands for, in every account. An account
+    /// with no label of that exact name can still match Gmail's search form
+    /// of it: `label:deal-flow` for "Deal Flow".
     static func named(_ name: String, in labels: [LabelRow]) -> [AccountLabel] {
-        labels.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
-            .map(AccountLabel.init(row:))
+        let wanted = searchForm(name)
+        let byAccount = Dictionary(grouping: labels, by: \.accountId)
+        return byAccount.keys.sorted().flatMap { accountId -> [AccountLabel] in
+            let rows = byAccount[accountId] ?? []
+            let exact = rows.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+            return (exact.isEmpty ? rows.filter { searchForm($0.name) == wanted } : exact)
+                .map(AccountLabel.init(row:))
+        }
+    }
+
+    /// Gmail writes a label in a search in lower case, with "-" for a space,
+    /// "/" (nested labels) and the other characters its syntax uses.
+    static func searchForm(_ name: String) -> String {
+        String(name.lowercased().map { ch in
+            ch.isWhitespace || "/&()\"|{}".contains(ch) ? "-" : ch
+        })
     }
 
     init(accountId: String, labelId: String) {

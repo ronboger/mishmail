@@ -2644,6 +2644,8 @@ struct ComposeRequest: Identifiable {
         let keepIds = Array(readStateKeepIds)
         let starKeepIds = Array(starStateKeepIds)
         let allLabels = labelsByAccount.values.flatMap { $0 }
+        let ownAliases = Dictionary(grouping: sendIdentities, by: \.accountId)
+            .mapValues { $0.map(\.email) }
         let savedViewsSnapshot = savedViews
         let activeVIP = activeVIPEmails
         // Search is single-window; mailbox views keep expanded load-more depth.
@@ -2717,7 +2719,8 @@ struct ComposeRequest: Identifiable {
                         // tests run this exact SQL (SearchThreadQueryTests).
                         let context = SearchThreadQuery.Context(
                             labels: allLabels, keepIds: keepIds,
-                            starKeepIds: starKeepIds, accountId: activeAccount)
+                            starKeepIds: starKeepIds, accountId: activeAccount,
+                            ownAliases: ownAliases)
                         return try SearchThreadQuery.fetch(
                             search: search, db: db, context: context,
                             limit: fetchLimit)
@@ -2729,7 +2732,7 @@ struct ComposeRequest: Identifiable {
                             q = MailStore.widen(q, for: view, archived: chips.showArchived, sent: chips.showSent)
                         }
                         q = MailStore.applyChips(q, chips, labels: allLabels,
-                                             keepIds: keepIds, starKeepIds: starKeepIds)
+                                                 keepIds: keepIds, starKeepIds: starKeepIds)
                         if let activeAccount { q = q.filter(Column("accountId") == activeAccount) }
                         let inbound = MailStore.usesInboundSort(for: view)
                         inboundSort = inbound
@@ -3003,6 +3006,11 @@ struct ComposeRequest: Identifiable {
 
     private var serverSearchTask: Task<Void, Never>?
     var serverSearching: Bool { serverSearchTask != nil }
+
+    /// See `SearchHint`.
+    var searchHint: String? {
+        SearchHint.text(for: committedSearch, hasGmailMatches: false)
+    }
 
     /// Local search only covers cached mail (within the sync window). This
     /// pulls matching messages straight from Gmail so a search can reach older
