@@ -135,7 +135,7 @@ struct ComposeView: View {
     /// Captured when a generation starts — resolving per render would re-read
     /// and re-decode the provider list from UserDefaults on every keystroke.
     @State private var suggestionsModelName: String?
-    @AppStorage(MailStore.suggestRepliesKey) private var suggestRepliesEnabled = true
+    @AppStorage(AITriage.autoSuggestRepliesKey) private var autoSuggestReplies = false
     /// Body focus is a plain Bool (not FocusState) because the body is an
     /// AppKit NSTextView — FocusState doesn't attach to NSViewRepresentable.
     @State private var bodyFocused = false
@@ -1235,40 +1235,43 @@ struct ComposeView: View {
 
             // The quoted original stays collapsed behind this pill (Gmail's
             // "…"). Clicking inlines it into the editor for viewing/editing.
-            if !quotedTail.isEmpty {
-                Button {
-                    expandQuote()
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.15), in: Capsule())
-                        .contentShape(Capsule())
+            HStack(spacing: 8) {
+                if !quotedTail.isEmpty {
+                    Button {
+                        expandQuote()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(request.forward ? "Show forwarded message" : "Show quoted text")
+                    .accessibilityLabel(request.forward ? "Show forwarded message" : "Show quoted text")
+                    .padding(.bottom, 8)
+                } else if quoteStartInBody != nil {
+                    // The quote has been inlined; let the user tuck it back
+                    // behind the "…" pill (Gmail's collapse control).
+                    Button {
+                        collapseQuote()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(request.forward ? "Hide forwarded message" : "Hide quoted text")
+                    .accessibilityLabel(request.forward ? "Hide forwarded message" : "Hide quoted text")
+                    .padding(.bottom, 8)
                 }
-                .buttonStyle(.plain)
-                .help(request.forward ? "Show forwarded message" : "Show quoted text")
-                .accessibilityLabel(request.forward ? "Show forwarded message" : "Show quoted text")
-                .padding(.bottom, 8)
-            } else if quoteStartInBody != nil {
-                // The quote has been inlined; let the user tuck it back
-                // behind the "…" pill (Gmail's collapse control).
-                Button {
-                    collapseQuote()
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.15), in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(request.forward ? "Hide forwarded message" : "Hide quoted text")
-                .accessibilityLabel(request.forward ? "Hide forwarded message" : "Hide quoted text")
-                .padding(.bottom, 8)
+                if suggestButtonVisible { suggestRepliesButton }
             }
 
             // Leftover card space goes below the pill (or the editor when
@@ -1990,7 +1993,6 @@ struct ComposeView: View {
     private var suggestionsEligible: Bool {
         replyTo != nil && !request.forward && editingDraft == nil
             && request.restore == nil
-            && suggestRepliesEnabled
             && composeToolVisible(.ai)
     }
 
@@ -2006,10 +2008,38 @@ struct ComposeView: View {
                 || suggestions.error != nil)
     }
 
-    /// Auto-start on open for a fresh reply — the chips appear where the reply
-    /// is written, so there's no separate button to find (or wait on).
+    /// The way in, while nothing is written and no strip is open. Closing the
+    /// strip brings it back.
+    private var suggestButtonVisible: Bool {
+        suggestionsEligible && !slashActive && authoredHeadIsEmpty
+            && !suggestionsStripVisible
+    }
+
+    private var suggestRepliesButton: some View {
+        Button {
+            withAnimation(.spring(duration: 0.25, bounce: 0)) { suggestReplies() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Suggest replies")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .background(Color.secondary.opacity(0.15), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Write up to three short replies with AI")
+        .accessibilityIdentifier("compose.suggestReplies")
+        .padding(.bottom, 8)
+    }
+
+    /// Starts on open only when the user asked for that in Settings.
     private func suggestRepliesIfEligible() {
-        guard suggestionsEligible, suggestions == .idle,
+        guard autoSuggestReplies, suggestionsEligible, suggestions == .idle,
               request.prefillBody == nil, authoredHeadIsEmpty else { return }
         suggestReplies()
     }

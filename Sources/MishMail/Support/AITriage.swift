@@ -5,8 +5,10 @@ import Foundation
 /// silent pass may run and how long a failure backs off.
 enum AITriage {
     static let autoClassifyKey = "autoClassifyEnabled"
-    /// Compose shows auto-generated reply chips for fresh replies (default on).
-    static let suggestRepliesKey = "composeSuggestReplies"
+    /// Compose generates reply chips as soon as a reply opens (default off: the
+    /// "Suggest replies" button starts them). Not the older
+    /// "composeSuggestReplies" key, whose default was on.
+    static let autoSuggestRepliesKey = "composeAutoSuggestReplies"
     /// Quiet auto-sort backs off this long after a failure so a down server
     /// isn't retried on every poll tick.
     static let failurePause: TimeInterval = 600

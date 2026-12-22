@@ -121,7 +121,6 @@ struct ComposeBodyEditor: NSViewRepresentable {
         // path than the body (stale pixels on delete lived in that mismatch).
         scroll.drawsBackground = true
         scroll.backgroundColor = .windowBackgroundColor
-        scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         scroll.horizontalScrollElasticity = .none
@@ -291,6 +290,7 @@ struct ComposeBodyEditor: NSViewRepresentable {
             if !isProgrammaticUpdate {
                 text.wrappedValue = textView.string
             }
+            (textView.enclosingScrollView as? OverlayComposeScrollView)?.hideScrollerForTyping()
             publishCaret(textView)
             publishSelection(textView)
             Self.highlight(textView, fontSize: fontSize)
@@ -589,30 +589,6 @@ struct ComposeBodyEditor: NSViewRepresentable {
                 storage.addAttribute(.writingDirection, value: [ltrEmbed], range: range)
             }
         }
-    }
-}
-
-/// NSScrollView that never yields to legacy scrollers.
-///
-/// AppKit resets `scrollerStyle` when `NSScroller.preferredScrollerStyle`
-/// changes (mouse connect, System Settings). Legacy style steals ~15pt of
-/// clip width the moment the body overflows — the Enter-key reflow jump.
-/// Forcing overlay here (not just in makeNSView) closes the one-frame window
-/// where a style flip could still reflow before the next updateNSView.
-final class OverlayComposeScrollView: NSScrollView {
-    override var scrollerStyle: NSScroller.Style {
-        get { .overlay }
-        set { super.scrollerStyle = .overlay }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        super.scrollerStyle = .overlay
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        super.scrollerStyle = .overlay
     }
 }
 

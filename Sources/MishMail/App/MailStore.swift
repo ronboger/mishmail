@@ -491,7 +491,6 @@ final class MailStore {
     /// server isn't retried on every 60-second sync tick.
     static let autoClassifyKey = AITriage.autoClassifyKey
     /// Compose shows auto-generated reply chips for fresh replies (default on).
-    static let suggestRepliesKey = AITriage.suggestRepliesKey
     @ObservationIgnored
     var autoClassifyPausedUntil: Date?
 

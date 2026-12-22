@@ -6,6 +6,11 @@ minor versions may still change behavior.
 
 ## [Unreleased]
 
+- **Suggested replies wait for you.** A reply opens without AI text. Press
+  "Suggest replies" to get up to three short answers. Settings → AI can turn
+  the automatic suggestions on again.
+- **The scroll bar stays hidden while you type an email.** It appeared on each
+  new line. Now it shows only when you scroll.
 - **A thread no longer opens scrolled past its start.** A short reply stays at
   the end of the conversation, with the earlier messages in view above it. A
   long message still opens at its first line.

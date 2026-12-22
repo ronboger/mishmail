@@ -1655,7 +1655,7 @@ struct AISettings: View {
     @State private var keepAlive: Int = Ollama.keepAliveSeconds
     @State private var contextTokens: Int = Ollama.contextTokens
     @AppStorage(MailStore.autoClassifyKey) private var autoClassify = true
-    @AppStorage(MailStore.suggestRepliesKey) private var suggestReplies = true
+    @AppStorage(AITriage.autoSuggestRepliesKey) private var autoSuggestReplies = false
     @AppStorage(AIWritingPreferences.storageKey) private var writingInstructions = ""
     @AppStorage(ThreadSummaryPolicy.autoSummarizeKey) private var autoSummarizeLocal = false
     @State private var providers: [LLMProviderConfig] = LLMProviderStore.load()
@@ -1894,9 +1894,9 @@ struct AISettings: View {
                 }
 
                 Section {
-                    Toggle("Suggest replies when you reply", isOn: $suggestReplies)
+                    Toggle("Suggest replies automatically", isOn: $autoSuggestReplies)
                 } footer: {
-                    Text("Opening a reply shows up to three suggested responses inside the compose card. Uses the Triage model above; the strip names the model it used.")
+                    Text("When this is off, press Suggest replies in a new reply to get up to three short answers. When it is on, they appear each time you open a reply. Uses the Triage model above.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
