@@ -827,7 +827,10 @@ struct ContentView: View {
         } else if store.selectedView == .outbox {
             OutboxListView()
         } else {
-            ThreadListView()
+            VStack(spacing: 0) {
+                ThreadListView()
+                SearchHintBar()
+            }
         }
     }
 
@@ -1275,30 +1278,10 @@ private extension ContentView {
                     // the field wins focus, Return would otherwise be eaten
                     // by the default branch below (it's a control character,
                     // so it neither deletes nor appends).
-                    if let thread = store.selectedThread {
-                        let labels = store.labelPickerLabels(for: thread)
-                        let createName = store.labelPickerCreateName(for: thread)
-                        let rowCount = labels.count + (createName != nil ? 1 : 0)
-                        let idx = min(picker.highlight, max(rowCount - 1, 0))
-                        if let label = labels[safe: idx] {
-                            store.toggleLabel(thread, labelId: label.gmailLabelId)
-                        } else if let createName {
-                            store.createLabelAndApply(name: createName, thread: thread)
-                        }
-                    }
+                    store.activateHighlightedLabel()
                     return nil
                 case 49 where picker.navigated:  // space after arrows: toggle
-                    if let thread = store.selectedThread {
-                        let labels = store.labelPickerLabels(for: thread)
-                        let createName = store.labelPickerCreateName(for: thread)
-                        let rowCount = labels.count + (createName != nil ? 1 : 0)
-                        let idx = min(picker.highlight, max(rowCount - 1, 0))
-                        if let label = labels[safe: idx] {
-                            store.toggleLabel(thread, labelId: label.gmailLabelId)
-                        } else if let createName {
-                            store.createLabelAndApply(name: createName, thread: thread)
-                        }
-                    }
+                    store.activateHighlightedLabel()
                     return nil
                 default:
                     // If the picker's text field hasn't grabbed focus yet (it

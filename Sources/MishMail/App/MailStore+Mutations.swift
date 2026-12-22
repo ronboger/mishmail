@@ -39,6 +39,7 @@ extension MailStore {
         let client = client(for: thread.accountId)
         let gmailThreadId = thread.gmailThreadId
         let isDemo = demoMode
+        let endedSnooze = SnoozeWake.endedSnooze(from: thread, to: updated)
         enqueueRemotePush(for: [thread.id]) { token in
             switch await persistence.value {
             case .failure(let error):
@@ -59,7 +60,8 @@ extension MailStore {
             guard !isDemo else { return }
             await self.applyRemoteThreadChange(
                 remote, client: client, accountId: thread.accountId,
-                gmailThreadId: gmailThreadId, token: token)
+                gmailThreadId: gmailThreadId, token: token,
+                endedSnooze: endedSnooze)
         }
         return updated
     }
@@ -92,11 +94,14 @@ extension MailStore {
     /// the result, and the replay before the next sync keeps Gmail's history
     /// from reverting it. A thread that already has a queued edit always
     /// queues (order matters: replay applies the folded change last).
+    /// `endedSnooze` is the wake date the edit cleared. Snooze is local, so a
+    /// revert from Gmail's labels alone would lose it.
     private func applyRemoteThreadChange(_ change: RemoteThreadChange,
                                          client: GmailClient,
                                          accountId: String,
                                          gmailThreadId: String,
-                                         token: UUID) async {
+                                         token: UUID,
+                                         endedSnooze: Date?) async {
         // An undo can have nothing to send (archive of a thread that had no
         // INBOX); Gmail rejects a modify with no labels.
         guard !change.isEmpty else { return }
@@ -130,7 +135,8 @@ extension MailStore {
             } else {
                 lastError = error.localizedDescription
                 await rederiveThreadFromMessages(
-                    accountId: accountId, gmailThreadId: gmailThreadId)
+                    accountId: accountId, gmailThreadId: gmailThreadId,
+                    endedSnooze: endedSnooze)
                 await sync(accountId: accountId)
             }
         }
@@ -182,10 +188,12 @@ extension MailStore {
         }) ?? 0
     }
 
-    private func rederiveThreadFromMessages(accountId: String, gmailThreadId: String) async {
+    private func rederiveThreadFromMessages(accountId: String, gmailThreadId: String,
+                                            endedSnooze: Date? = nil) async {
         let threadId = "\(accountId):\(gmailThreadId)"
         _ = try? await db.write { db in
-            try OptimisticThreadWrite.rederiveOrDelete(db, threadId: threadId, accountId: accountId)
+            try OptimisticThreadWrite.rederiveOrDelete(
+                db, threadId: threadId, accountId: accountId, endedSnooze: endedSnooze)
         }
         scheduleThreadMutationReconciliation()
     }
@@ -399,6 +407,12 @@ extension MailStore {
 
         let persistence = enqueueBulkThreadPersistence(edits)
         let isDemo = demoMode
+        var endedSnoozes: [String: Date] = [:]
+        for edit in edits {
+            endedSnoozes[edit.original.id] = SnoozeWake.endedSnooze(
+                from: edit.original, to: edit.updated)
+        }
+        let revertSnoozes = endedSnoozes
         var accountIds: [String] = []
         for thread in targets where !accountIds.contains(thread.accountId) {
             accountIds.append(thread.accountId)
@@ -428,7 +442,7 @@ extension MailStore {
             }
             guard !isDemo else { return }
             await self.applyRemoteBulkThreadChange(
-                remote, threads: targets, token: token)
+                remote, threads: targets, token: token, endedSnoozes: revertSnoozes)
         }
         return edits.map(\.updated)
     }
@@ -437,11 +451,16 @@ extension MailStore {
     /// that had no INBOX before the action do not get it from the undo.
     private func undoThreads(_ action: ThreadUndo.Action,
                              acted: [MailThread], originals: [MailThread]) {
+        let snoozes = Dictionary(originals.map { ($0.id, $0.snoozeUntil) },
+                                 uniquingKeysWith: { first, _ in first })
         for group in ThreadUndo.undoGroups(acted: acted, originals: originals) {
             let wasInInbox = group.wasInInbox
             mutateThreads(group.threads,
                           remote: ThreadUndo.undoRemote(action, wasInInbox: wasInInbox),
-                          local: { ThreadUndo.restore(action, wasInInbox: wasInInbox, &$0) })
+                          local: {
+                              ThreadUndo.restore(action, wasInInbox: wasInInbox,
+                                                 snoozeUntil: snoozes[$0.id] ?? nil, &$0)
+                          })
         }
     }
 
@@ -483,21 +502,24 @@ extension MailStore {
     /// folding, rollback, banner, and resync in `applyRemoteThreadChange`.
     private func applyRemoteBulkThreadChange(_ change: RemoteThreadChange,
                                              threads: [MailThread],
-                                             token: UUID) async {
+                                             token: UUID,
+                                             endedSnoozes: [String: Date]) async {
         await BoundedLanes.run(threads, maxInFlight: Self.bulkRemoteMaxInFlight,
                                lane: { $0.accountId }) { thread in
-            await self.applyRemoteBulkThreadMember(change, thread: thread, token: token)
+            await self.applyRemoteBulkThreadMember(
+                change, thread: thread, token: token, endedSnooze: endedSnoozes[thread.id])
         }
     }
 
     private func applyRemoteBulkThreadMember(_ change: RemoteThreadChange,
                                              thread: MailThread,
-                                             token: UUID) async {
+                                             token: UUID,
+                                             endedSnooze: Date?) async {
         guard !isShuttingDown else { return }
         await applyRemoteThreadChange(
             change, client: client(for: thread.accountId),
             accountId: thread.accountId, gmailThreadId: thread.gmailThreadId,
-            token: token)
+            token: token, endedSnooze: endedSnooze)
     }
 
     /// Re-pin threads under an active unread/read filter so a previously
@@ -678,6 +700,8 @@ extension MailStore {
                 return true
             }
             return !parsed.includesLocation(inTrash: t.inTrash, inSpam: t.inSpam)
+                || !parsed.includesMailboxes(
+                    inInbox: t.inInbox, inSent: t.inSent, inDrafts: t.inDrafts)
         }
         if t.inTrash {
             if case .trash = selectedView { return false }
@@ -712,7 +736,7 @@ extension MailStore {
             // Sticky keep after unstar so triage can continue in Starred.
             return !t.isStarred && !starStateKeepIds.contains(t.id)
         case .snoozed:
-            guard let until = t.snoozeUntil else { return true }
+            guard !t.inSpam, let until = t.snoozeUntil else { return true }
             return until <= Date()
         case .trash:
             return !t.inTrash
@@ -775,7 +799,8 @@ extension MailStore {
             self.mutateThread(
                 acted, remote: ThreadUndo.undoRemote(.archive, wasInInbox: wasInInbox)
             ) {
-                ThreadUndo.restore(.archive, wasInInbox: wasInInbox, &$0)
+                ThreadUndo.restore(.archive, wasInInbox: wasInInbox,
+                                   snoozeUntil: thread.snoozeUntil, &$0)
             }
             self.restoreSelectionFocus(priorFocus)
         }
@@ -820,7 +845,8 @@ extension MailStore {
             self.mutateThread(
                 acted, remote: ThreadUndo.undoRemote(.spam, wasInInbox: wasInInbox)
             ) {
-                ThreadUndo.restore(.spam, wasInInbox: wasInInbox, &$0)
+                ThreadUndo.restore(.spam, wasInInbox: wasInInbox,
+                                   snoozeUntil: thread.snoozeUntil, &$0)
             }
             self.restoreSelectionFocus(priorFocus)
         }
@@ -841,7 +867,8 @@ extension MailStore {
             self.mutateThread(
                 acted, remote: ThreadUndo.undoRemote(.notSpam, wasInInbox: wasInInbox)
             ) {
-                ThreadUndo.restore(.notSpam, wasInInbox: wasInInbox, &$0)
+                ThreadUndo.restore(.notSpam, wasInInbox: wasInInbox,
+                                   snoozeUntil: thread.snoozeUntil, &$0)
             }
             self.restoreSelectionFocus(priorFocus)
         }
@@ -895,7 +922,8 @@ extension MailStore {
             self.mutateThread(
                 acted, remote: ThreadUndo.undoRemote(.trash, wasInInbox: wasInInbox)
             ) {
-                ThreadUndo.restore(.trash, wasInInbox: wasInInbox, &$0)
+                ThreadUndo.restore(.trash, wasInInbox: wasInInbox,
+                                   snoozeUntil: thread.snoozeUntil, &$0)
             }
             self.restoreSelectionFocus(priorFocus)
         }
@@ -953,6 +981,39 @@ extension MailStore {
         mutateThreads(targets, remote: .modify(add: starring ? ["STARRED"] : [],
                                                remove: starring ? [] : ["STARRED"]),
                       local: { $0.isStarred = starring })
+    }
+
+    /// `l` with checked rows. Needs no focused row. Checked ids can outlive
+    /// their rows; with no row left there is nothing to label.
+    func openLabelPickerForChecked() {
+        let targets = checkedThreadsInOrder
+        guard !targets.isEmpty else { return }
+        openLabelPicker(bulk: targets)
+    }
+
+    /// Bulk label: if any checked thread that can have the label lacks it,
+    /// label them all; else remove it. `labelIds` is the label's id in each
+    /// account. The rows stay checked, so a second label needs no new
+    /// selection.
+    func toggleLabel(name: String, labelIds: [String: String], onChecked targets: [MailThread]) {
+        let plan = LabelAssignment.plan(labelIds: labelIds, threads: targets)
+        guard !plan.groups.isEmpty else { return }
+        func change(_ group: LabelAssignment.Group, _ threads: [MailThread],
+                    add: Bool) -> [MailThread] {
+            let id = group.labelId
+            return mutateThreads(threads, remote: .modify(add: add ? [id] : [],
+                                                          remove: add ? [] : [id])) {
+                $0.applyLabelMutation(add: add ? [id] : [], remove: add ? [] : [id])
+            }
+        }
+        let acted = plan.groups.map { ($0, change($0, $0.threads, add: plan.applies)) }
+        labelPicker.absorb(acted.flatMap(\.1))
+        offerUndo(LabelAssignment.undoLabel(plan, name: name)) { [weak self] in
+            guard let self else { return }
+            let restored = acted.flatMap { change($0.0, $0.1, add: !plan.applies) }
+            self.labelPicker.absorb(restored)
+        }
+        if let notice = LabelAssignment.skippedNotice(plan, name: name) { showNotice(notice) }
     }
 
     /// Remember pre-star Down/Up neighbors so the next ±1 move stays in the
@@ -1131,7 +1192,8 @@ extension MailStore {
             self.mutateThread(
                 acted, remote: ThreadUndo.undoRemote(action, wasInInbox: wasInInbox)
             ) {
-                ThreadUndo.restore(action, wasInInbox: wasInInbox, &$0)
+                ThreadUndo.restore(action, wasInInbox: wasInInbox,
+                                   snoozeUntil: thread.snoozeUntil, &$0)
             }
         }
     }
@@ -1172,14 +1234,20 @@ extension MailStore {
 
     /// Wakes snoozed threads whose date has passed: clears the snooze and
     /// restores INBOX (locally and on Gmail). Runs on the sync tick.
+    /// A thread in Trash or Spam (put there in another client, or by an older
+    /// version) only loses its snooze: it must never get INBOX back.
     func fireDueSnoozes() async {
+        // A trash or archive still on its way to the database would look
+        // like a plain due snooze to the read below.
+        _ = await threadMutationPersistenceTask?.value
+        guard !isShuttingDown else { return }
         let now = Date()
         let pool = db
-        let due = (try? await pool.read { db in
-            try MailThread
-                .filter(Column("snoozeUntil") != nil && Column("snoozeUntil") <= now)
-                .fetchAll(db)
-        }) ?? []
-        for thread in due { snooze(thread, until: nil) }
+        guard let due = try? await pool.read({ try SnoozeWake.due($0, now: now) }) else { return }
+        for thread in due.wake { snooze(thread, until: nil) }
+        guard !due.discard.isEmpty else { return }
+        let ids = due.discard.map(\.id)
+        _ = try? await pool.write { try SnoozeWake.discard($0, threadIds: ids, now: now) }
+        scheduleThreadMutationReconciliation()
     }
 }

@@ -161,8 +161,113 @@ final class SearchQueryTests: XCTestCase {
     }
 
     func testUnknownInValueStaysText() {
-        let q = SearchQuery.parse("in:inbox hello")
+        let q = SearchQuery.parse("in:coffee hello")
         XCTAssertEqual(q.location, .standard)
-        XCTAssertEqual(q.text, "in:inbox hello")
+        XCTAssertTrue(q.mailboxes.isEmpty)
+        XCTAssertEqual(q.text, "in:coffee hello")
+    }
+
+    /// Was plain text once: "in" and "inbox" became required words.
+    func testInMailboxOperators() {
+        let q = SearchQuery.parse("in:inbox hello")
+        XCTAssertEqual(q.mailboxes, [.inbox])
+        XCTAssertEqual(q.location, .standard)
+        XCTAssertEqual(q.text, "hello")
+        XCTAssertEqual(SearchQuery.parse("in:sent IN:Drafts").mailboxes, [.sent, .drafts])
+        XCTAssertEqual(SearchQuery.parse("in:draft is:snoozed").mailboxes, [.drafts, .snoozed])
+        XCTAssertTrue(SearchQuery.parse("in:inbox").isFilterOnly)
+
+        XCTAssertTrue(q.includesMailboxes(inInbox: true, inSent: false, inDrafts: false))
+        XCTAssertFalse(q.includesMailboxes(inInbox: false, inSent: true, inDrafts: false),
+                       "archive must take the row out of an in:inbox search")
+        XCTAssertTrue(SearchQuery.parse("hello")
+            .includesMailboxes(inInbox: false, inSent: false, inDrafts: false))
+    }
+
+    func testCcBccAndFilename() {
+        let q = SearchQuery.parse("cc:bob bcc:\"Ann Lee\" filename:pdf filename:\"q3 plan\" x")
+        XCTAssertEqual(q.cc, "bob")
+        XCTAssertEqual(q.bcc, "Ann Lee")
+        XCTAssertEqual(q.filenames, ["pdf", "q3 plan"])
+        XCTAssertEqual(q.text, "x")
+    }
+
+    func testRelativeDates() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar.current
+        func ago(_ component: Calendar.Component, _ n: Int) -> Date {
+            cal.date(byAdding: component, value: -n, to: now)!
+        }
+        XCTAssertEqual(SearchQuery.parse("newer_than:2d", now: now).after, ago(.day, 2))
+        XCTAssertEqual(SearchQuery.parse("newer_than:3w", now: now).after, ago(.weekOfYear, 3))
+        XCTAssertEqual(SearchQuery.parse("older_than:6m", now: now).before, ago(.month, 6))
+        XCTAssertEqual(SearchQuery.parse("OLDER_THAN:1Y", now: now).before, ago(.year, 1))
+        // The tightest bound wins when several apply.
+        let both = SearchQuery.parse("newer_than:1y newer_than:2d", now: now)
+        XCTAssertEqual(both.after, ago(.day, 2))
+        for bad in ["older_than:soon", "newer_than:d", "older_than:0d", "newer_than:-2d"] {
+            let q = SearchQuery.parse(bad, now: now)
+            XCTAssertNil(q.after)
+            XCTAssertNil(q.before)
+            XCTAssertEqual(q.text, bad)
+        }
+    }
+
+    func testNegatedTerms() {
+        let q = SearchQuery.parse(
+            "report -draft -\"final copy\" -from:bob -label:work -has:attachment -in:inbox -is:starred")
+        XCTAssertEqual(q.text, "report")
+        XCTAssertEqual(q.exclusions, [
+            .text("draft"), .text("final copy"), .from("bob"), .label("work"),
+            .attachment, .mailbox(.inbox), .starred,
+        ])
+        XCTAssertNil(q.from)
+        XCTAssertFalse(q.hasAttachment)
+        XCTAssertEqual(SearchQuery.parse("-is:unread").unread, false)
+        XCTAssertEqual(SearchQuery.parse("-is:read").unread, true)
+        XCTAssertNotNil(SearchQuery.parse("-after:2026/07/01").before)
+        XCTAssertNotNil(SearchQuery.parse("-older_than:2d").after)
+        XCTAssertTrue(SearchQuery.parse("-draft").isFilterOnly)
+    }
+
+    func testOrdinaryTextWithDashesAndColonsStaysText() {
+        for text in ["re: a-b", "-", "budget - final", "--", "-> next", "a-b",
+                     "https://x.com/a-b?c=d:e", "http://localhost:80", "note: call",
+                     "size: large", "list: milk", "size:large", "\"in:inbox\"", "10:30-11:00"] {
+            let q = SearchQuery.parse(text)
+            XCTAssertEqual(q.text, text)
+            XCTAssertFalse(q.isFilterOnly, text)
+            XCTAssertTrue(q.exclusions.isEmpty, text)
+            XCTAssertTrue(q.unsupported.isEmpty, text)
+        }
+    }
+
+    func testCategoryAndImportantAreLabels() {
+        XCTAssertEqual(SearchQuery.parse("category:updates is:important").labels,
+                       ["CATEGORY_UPDATES", "IMPORTANT"])
+        XCTAssertEqual(SearchQuery.parse("category:coffee").text, "category:coffee")
+    }
+
+    // MARK: - Operators only Gmail can apply
+
+    func testUnsupportedOperatorsAreNotText() {
+        let q = SearchQuery.parse("larger:5M invoice -has:drive list:dev.x.com")
+        XCTAssertEqual(q.text, "invoice")
+        XCTAssertEqual(q.unsupported, ["larger:5M", "-has:drive", "list:dev.x.com"])
+        XCTAssertFalse(q.needsGmail)
+        XCTAssertTrue(SearchQuery.parse("larger:5M").needsGmail)
+        XCTAssertTrue(SearchQuery.parse("larger:5M in:anywhere").needsGmail)
+        XCTAssertFalse(SearchQuery.parse("larger:5M in:trash").needsGmail)
+        XCTAssertFalse(SearchQuery.parse("invoice").needsGmail)
+    }
+
+    func testSearchHint() {
+        XCTAssertNil(SearchHint.text(for: "from:bob invoice", hasGmailMatches: false))
+        XCTAssertNil(SearchHint.text(for: "", hasGmailMatches: false))
+        XCTAssertEqual(SearchHint.text(for: "larger:5M", hasGmailMatches: false),
+                       "Only Gmail can search for “larger:5M”.")
+        XCTAssertEqual(SearchHint.text(for: "invoice larger:5M", hasGmailMatches: false),
+                       "These results ignore “larger:5M”. Only Gmail can apply it.")
+        XCTAssertNil(SearchHint.text(for: "invoice larger:5M", hasGmailMatches: true))
     }
 }

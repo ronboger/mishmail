@@ -125,16 +125,30 @@ final class SearchThreadQueryTests: XCTestCase {
         }
     }
 
-    /// An operator the parser does not know stays plain text: the words go
-    /// to full-text search, they are never dropped.
+    /// An operator nobody knows stays plain text: the words go to full-text
+    /// search, they are never dropped.
     func testUnknownOperatorIsPlainText() throws {
         let q = try makeDB()
         try q.write { db in
-            try seed(db, "t1", subject: "larger 5M files")
+            try seed(db, "t1", subject: "bigger 5M files")
             try seed(db, "t2", subject: "Lunch plans")
         }
         try q.read { db in
-            XCTAssertEqual(try ids(db, "larger:5M"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "bigger:5M"), ["a:t1"])
+        }
+    }
+
+    /// A Gmail operator with no local data does not hide the other matches,
+    /// and alone it does not list all mail.
+    func testGmailOnlyOperatorIsIgnoredLocally() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", subject: "Invoice")
+            try seed(db, "t2", subject: "Lunch plans")
+        }
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "invoice larger:5M"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "larger:5M"), [])
         }
     }
 
@@ -289,6 +303,52 @@ final class SearchThreadQueryTests: XCTestCase {
         }
     }
 
+    /// Both accounts have a `Label_1`; only account A calls it Work.
+    func testLabelDoesNotMatchTheSameIdInAnotherAccount() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", userLabels: ["Label_1"])
+            try seed(db, "t2", account: Self.otherAccount, userLabels: ["Label_1"])
+            try seed(db, "t3", account: Self.otherAccount, userLabels: ["Label_5"])
+        }
+        let work = label("Work", "Label_1")
+        let travel = label("Travel", "Label_1", account: Self.otherAccount)
+        let otherWork = label("work", "Label_5", account: Self.otherAccount)
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "label:work", .init(labels: [work, travel])), ["a:t1"])
+            XCTAssertEqual(try ids(db, "label:travel", .init(labels: [work, travel])), ["b:t2"])
+            // The same name in both accounts matches both, each by its own id.
+            XCTAssertEqual(
+                try ids(db, "label:work", .init(labels: [work, travel, otherWork])).sorted(),
+                ["a:t1", "b:t3"])
+        }
+    }
+
+    /// The unified Labels chip: a bare id plus the name on the chip.
+    func testLabelChipMatchesTheAccountThatOwnsTheName() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", userLabels: ["Label_1"])
+            try seed(db, "t2", account: Self.otherAccount, userLabels: ["Label_1"])
+            try seed(db, "t3")
+        }
+        let rows = [label("Work", "Label_1"),
+                    label("Travel", "Label_1", account: Self.otherAccount)]
+        func chip(_ name: String?, exclude: Bool = false) throws -> [String] {
+            let pairs = AccountLabel.matching(chipLabelId: "Label_1", name: name, in: rows)
+            return try q.read { db in
+                try AccountLabel.filter(MailThread.all(), anyOf: pairs, exclude: exclude)
+                    .fetchAll(db).map(\.id).sorted()
+            }
+        }
+        XCTAssertEqual(try chip("Work"), ["a:t1"])
+        XCTAssertEqual(try chip("Travel"), ["b:t2"])
+        XCTAssertEqual(try chip("Work", exclude: true), ["a:t3", "b:t2"])
+        // Renamed since the view was saved: the id is all that is left.
+        XCTAssertEqual(try chip("Old name"), ["a:t1", "b:t2"])
+        XCTAssertTrue(AccountLabel.matching(chipLabelId: "SENT", name: "Sent", in: rows).isEmpty)
+    }
+
     func testUnknownLabelNameFallsBackToSystemLabel() throws {
         let q = try makeDB()
         try q.write { db in
@@ -303,6 +363,251 @@ final class SearchThreadQueryTests: XCTestCase {
             XCTAssertEqual(try ids(db, "label:sent"), ["a:t2"])
             XCTAssertEqual(try ids(db, "label:important"), ["a:t3"])
             XCTAssertEqual(try ids(db, "label:nosuchlabel"), [])
+        }
+    }
+
+    func testLabelSearchForm() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", userLabels: ["Label_7"])
+            try seed(db, "t2", userLabels: ["Label_8"])
+            try seed(db, "t3", account: Self.otherAccount, userLabels: ["Label_9"])
+        }
+        let context = SearchThreadQuery.Context(labels: [
+            label("Deal Flow", "Label_7"), label("Work/Q3 Plans", "Label_8"),
+            label("deal-flow", "Label_9", account: Self.otherAccount)])
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "label:deal-flow", context).sorted(), ["a:t1", "b:t3"])
+            XCTAssertEqual(try ids(db, "label:\"Deal Flow\"", context).sorted(), ["a:t1", "b:t3"])
+            XCTAssertEqual(try ids(db, "label:work-q3-plans", context), ["a:t2"])
+            XCTAssertEqual(try ids(db, "label:deal", context), [])
+            XCTAssertEqual(try ids(db, "-label:deal-flow", context), ["a:t2"])
+        }
+    }
+
+    // MARK: - Mailboxes, me, cc, filename
+
+    func testInInboxSentAndDrafts() throws {
+        let q = try makeDB()
+        let later = Date().addingTimeInterval(3600)
+        try q.write { db in
+            try seed(db, "t1", subject: "Plan", labelIds: "INBOX")
+            try seed(db, "t2", subject: "Plan", labelIds: "SENT")
+            try seed(db, "t3", subject: "Plan", labelIds: "DRAFT", inDrafts: true)
+            try seed(db, "t4", subject: "Plan", labelIds: "INBOX SPAM")
+            try seed(db, "t5", subject: "Plan", labelIds: "", snoozeUntil: later)
+        }
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "in:inbox"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "in:inbox plan"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "in:sent"), ["a:t2"])
+            XCTAssertEqual(try ids(db, "in:drafts"), ["a:t3"])
+            XCTAssertEqual(try ids(db, "label:drafts"), ["a:t3"])
+            XCTAssertEqual(try ids(db, "in:snoozed"), ["a:t5"])
+            XCTAssertEqual(try ids(db, "plan -in:inbox").sorted(), ["a:t2", "a:t3", "a:t5"])
+            XCTAssertEqual(try ids(db, "in:inbox in:anywhere").sorted(), ["a:t1", "a:t4"])
+            XCTAssertEqual(try ids(db, "in:anywhere -in:spam -in:snoozed").sorted(),
+                           ["a:t1", "a:t2", "a:t3"])
+        }
+    }
+
+    func testMeIsTheAccountOrItsAlias() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", fromDisplay: "A", fromEmail: Self.account,
+                     messages: [Msg(from: "A <\(Self.account)>", to: "bob@corp.com")])
+            try seed(db, "t2", messages: [Msg(to: "Bob <bob@corp.com>, <A@X.com>")])
+            try seed(db, "t3", messages: [Msg(from: "Alias <hi@brand.com>", to: "team@corp.com")])
+            // "me" inside a word or a longer address is not me.
+            try seed(db, "t4", fromDisplay: "James", fromEmail: "james@corp.com",
+                     messages: [Msg(from: "James <james@corp.com>", to: "aa@x.com")])
+            // The alias belongs to account A only.
+            try seed(db, "t5", account: Self.otherAccount,
+                     messages: [Msg(from: "hi@brand.com", to: "x@corp.com")])
+        }
+        let context = SearchThreadQuery.Context(
+            ownAliases: [Self.account: [Self.account, "Hi@brand.com"]])
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "from:me"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "from:me", context).sorted(), ["a:t1", "a:t3"])
+            XCTAssertEqual(try ids(db, "to:me", context), ["a:t2"])
+            XCTAssertEqual(try ids(db, "-from:me", context).sorted(), ["a:t2", "a:t4", "b:t5"])
+        }
+    }
+
+    func testCcAndBccMatchOnlyTheirHeader() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", messages: [Msg(to: "dan@corp.com")])
+            try seed(db, "t2", messages: [Msg(cc: "Dan <dan@corp.com>")])
+            try seed(db, "t3", messages: [Msg(bcc: "dan@corp.com")])
+        }
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "cc:dan"), ["a:t2"])
+            XCTAssertEqual(try ids(db, "bcc:dan"), ["a:t3"])
+            XCTAssertEqual(try ids(db, "-cc:dan").sorted(), ["a:t1", "a:t3"])
+        }
+    }
+
+    func testFilename() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", hasAttachment: true, messages: [Msg(attachments: ["Q3_plan.pdf"])])
+            try seed(db, "t2", hasAttachment: true, messages: [Msg(attachments: ["Q3-plan.xlsx"])])
+            try seed(db, "t3")
+        }
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "filename:pdf"), ["a:t1"])
+            // "_" is a character here, not LIKE's wildcard.
+            XCTAssertEqual(try ids(db, "filename:q3_plan"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "has:attachment -filename:pdf"), ["a:t2"])
+        }
+    }
+
+    // MARK: - Negation and relative dates
+
+    func testExcludedWordsAndPhrases() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", subject: "Report final copy")
+            try seed(db, "t2", subject: "Report article")
+            try seed(db, "t3", subject: "Report copy, not final")
+            try seed(db, "t4", subject: "Lunch")
+        }
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "report -lunch").sorted(), ["a:t1", "a:t2", "a:t3"])
+            XCTAssertEqual(try ids(db, "report -art").sorted(), ["a:t1", "a:t2", "a:t3"])
+            XCTAssertEqual(try ids(db, "report -article").sorted(), ["a:t1", "a:t3"])
+            XCTAssertEqual(try ids(db, "report -\"final copy\"").sorted(), ["a:t2", "a:t3"])
+            XCTAssertEqual(try ids(db, "-report"), ["a:t4"])
+            XCTAssertEqual(try ids(db, "-subject:report"), ["a:t4"])
+            // A dash inside or beside words is only punctuation.
+            XCTAssertEqual(try ids(db, "report - final").sorted(), ["a:t1", "a:t3"])
+        }
+    }
+
+    func testOlderAndNewerThan() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "new", messages: [Msg(date: Date().addingTimeInterval(-3600))])
+            try seed(db, "old", messages: [Msg(date: Date().addingTimeInterval(-40 * 86_400))])
+        }
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "newer_than:2d"), ["a:new"])
+            XCTAssertEqual(try ids(db, "older_than:1m"), ["a:old"])
+            XCTAssertEqual(try ids(db, "older_than:1y"), [])
+        }
+    }
+
+    // MARK: - Search all of Gmail
+
+    /// Gmail matched the body, which the local index does not have.
+    func testGmailMatchesJoinTheLocalOnes() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", subject: "Invoice", messages: [Msg(date: Self.day(2026, 7, 3))])
+            try seed(db, "t2", subject: "Hello", messages: [Msg(date: Self.day(2026, 7, 5))])
+            try seed(db, "t3", account: Self.otherAccount, subject: "Hi",
+                     messages: [Msg(date: Self.day(2026, 7, 1))])
+            try seed(db, "t4", subject: "Lunch")
+        }
+        let found = ["a:t2", "b:t3", "a:t1", "a:missing"]
+        try q.read { db in
+            XCTAssertEqual(try ids(db, "invoice"), ["a:t1"])
+            XCTAssertEqual(try ids(db, "invoice", .init(gmailMatchIds: found)),
+                           ["a:t2", "a:t1", "b:t3"])
+            XCTAssertEqual(
+                try ids(db, "invoice", .init(accountId: Self.account, gmailMatchIds: found)),
+                ["a:t2", "a:t1"])
+        }
+    }
+
+    func testGmailMatchesRespectTrashSpamAndTriage() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", labelIds: "TRASH")
+            try seed(db, "t2", labelIds: "SPAM")
+            try seed(db, "t3", labelIds: "Label_1")
+            try seed(db, "t4", labelIds: "INBOX", isUnread: true)
+        }
+        let found = ["a:t1", "a:t2", "a:t3", "a:t4"]
+        try q.read { db in
+            func run(_ search: String, keep: [String] = []) throws -> [String] {
+                try ids(db, search, .init(keepIds: keep, gmailMatchIds: found)).sorted()
+            }
+            XCTAssertEqual(try run("zzz"), ["a:t3", "a:t4"])
+            XCTAssertEqual(try run("zzz in:trash"), ["a:t1"])
+            XCTAssertEqual(try run("zzz in:spam"), ["a:t2"])
+            XCTAssertEqual(try run("zzz in:anywhere"), found)
+            XCTAssertEqual(try run("zzz in:inbox"), ["a:t4"])
+            XCTAssertEqual(try run("zzz is:unread"), ["a:t4"])
+            XCTAssertEqual(try run("zzz is:unread", keep: ["a:t3"]), ["a:t3", "a:t4"])
+        }
+    }
+
+    /// The local filter ignores `larger:`, so once Gmail answered, only its
+    /// matches are results.
+    func testGmailMatchesReplaceLocalOnesForAGmailOnlyOperator() throws {
+        let q = try makeDB()
+        try q.write { db in
+            try seed(db, "t1", subject: "Invoice small")
+            try seed(db, "t2", subject: "Invoice big")
+        }
+        try q.read { db in
+            let context = SearchThreadQuery.Context(gmailMatchIds: ["a:t2"])
+            XCTAssertEqual(try ids(db, "invoice larger:5M", context), ["a:t2"])
+            XCTAssertEqual(try ids(db, "larger:5M", context), ["a:t2"])
+        }
+    }
+
+    /// A full window of newer local matches must not cut Gmail's older ones,
+    /// and many ids must not pass SQLite's variable limit.
+    func testGmailMatchesSurviveAFullWindowAndManyIds() throws {
+        let q = try makeDB()
+        try q.write { db in
+            for i in 0..<20 {
+                try seed(db, "n\(i)", subject: "Report", messages: [Msg(date: Self.day(2026, 7, 10))])
+            }
+            try seed(db, "old", subject: "Hello", messages: [Msg(date: Self.day(2020, 1, 1))])
+        }
+        let found = (0..<40_000).map { "a:x\($0)" } + ["a:old"]
+        try q.read { db in
+            let got = try ids(db, "report", .init(gmailMatchIds: found), limit: 10)
+            XCTAssertEqual(got.count, 10)
+            XCTAssertEqual(got.last, "a:old")
+        }
+    }
+
+    // MARK: - Query plans
+
+    /// Every operator reads its table through an index: no full scan of
+    /// message, attachment or thread_label. The mailbox and label operators
+    /// also walk threads in date order and stop at the limit; the header
+    /// operators sort their matches, as `from:` and text always did.
+    func testOperatorsUseIndexes() throws {
+        let q = try makeDB()
+        let context = SearchThreadQuery.Context(
+            labels: [label("Work", "Label_1")], ownAliases: [Self.account: ["hi@brand.com"]])
+        try q.read { db in
+            for search in ["from:me", "to:me", "cc:dan", "filename:pdf", "label:work",
+                           "-label:work", "-from:bob", "in:inbox", "in:sent", "in:drafts",
+                           "report -draft"] {
+                let request = try SearchThreadQuery.request(
+                    search: search, db: db, context: context)
+                    .order(Column("lastDate").desc, Column("id").desc).limit(300)
+                let prepared = try request.makePreparedRequest(db, forSingleResult: false)
+                let plan = try Row.fetchAll(
+                    db, sql: "EXPLAIN QUERY PLAN " + prepared.statement.sql,
+                    arguments: prepared.statement.arguments)
+                    .map { $0["detail"] as String }
+                for table in ["message", "attachment", "thread_label"] {
+                    XCTAssertFalse(
+                        plan.contains { $0 == "SCAN \(table)" }, "\(search): \(plan)")
+                }
+                guard search.hasPrefix("in:") || search.hasPrefix("label:") else { continue }
+                XCTAssertFalse(plan.contains { $0 == "USE TEMP B-TREE FOR ORDER BY" },
+                               "\(search) sorts every match: \(plan)")
+            }
         }
     }
 

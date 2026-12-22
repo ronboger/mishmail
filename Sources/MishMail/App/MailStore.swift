@@ -22,6 +22,18 @@ final class LabelPickerState: ObservableObject {
     // True once arrows moved the highlight; space then toggles the
     // highlighted label instead of typing into the filter. Typing resets it.
     var navigated = false
+    // The checked threads the picker acts on, fixed when it opens; nil = the
+    // focused thread. A row can leave the list while the picker is up (its
+    // label came off in that label's view), and Return must then not fall
+    // through to whatever is focused.
+    @Published var bulkTargets: [MailThread]?
+
+    /// Keep the fixed targets current after a label edit or its undo.
+    func absorb(_ updated: [MailThread]) {
+        guard let targets = bulkTargets else { return }
+        let byId = Dictionary(updated.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        bulkTargets = targets.map { byId[$0.id] ?? $0 }
+    }
 }
 
 /// List-row focus (highlight), split out of MailStore so holding ↓ / j only
@@ -410,8 +422,10 @@ final class MailStore {
 
     /// Open the label picker with fresh state — every entry point (shortcut,
     /// command palette, toolbar/"Add category") must go through here so a
-    /// stale query/highlight from the last use never leaks in.
-    func openLabelPicker() {
+    /// stale query/highlight from the last use never leaks in. `bulk` are
+    /// the checked threads; without it the picker acts on the focused one.
+    func openLabelPicker(bulk: [MailThread]? = nil) {
+        labelPicker.bulkTargets = bulk
         labelPicker.query = ""
         labelPicker.highlight = 0
         labelPicker.navigated = false
@@ -2644,6 +2658,11 @@ struct ComposeRequest: Identifiable {
         let keepIds = Array(readStateKeepIds)
         let starKeepIds = Array(starStateKeepIds)
         let allLabels = labelsByAccount.values.flatMap { $0 }
+        // A new or cleared query drops what Gmail returned for the old one.
+        if let matches = serverSearchMatches, matches.query != search { serverSearchMatches = nil }
+        let gmailMatchIds = serverSearchMatches?.ids ?? []
+        let ownAliases = Dictionary(grouping: sendIdentities, by: \.accountId)
+            .mapValues { $0.map(\.email) }
         let savedViewsSnapshot = savedViews
         let activeVIP = activeVIPEmails
         // Search is single-window; mailbox views keep expanded load-more depth.
@@ -2717,18 +2736,20 @@ struct ComposeRequest: Identifiable {
                         // tests run this exact SQL (SearchThreadQueryTests).
                         let context = SearchThreadQuery.Context(
                             labels: allLabels, keepIds: keepIds,
-                            starKeepIds: starKeepIds, accountId: activeAccount)
+                            starKeepIds: starKeepIds, accountId: activeAccount,
+                            ownAliases: ownAliases, gmailMatchIds: gmailMatchIds)
                         return try SearchThreadQuery.fetch(
                             search: search, db: db, context: context,
-                            limit: fetchLimit)
+                            limit: windowLimit)
                     } else {
                         var q = MailStore.baseQuery(for: view, savedViews: savedViewsSnapshot,
-                                                    keepIds: keepIds, starKeepIds: starKeepIds)
+                                                    labels: allLabels, keepIds: keepIds, starKeepIds: starKeepIds)
                         if chips.showArchived || chips.showSent {
                             // Widen from inbox-only before layering the other chips.
                             q = MailStore.widen(q, for: view, archived: chips.showArchived, sent: chips.showSent)
                         }
-                        q = MailStore.applyChips(q, chips, keepIds: keepIds, starKeepIds: starKeepIds)
+                        q = MailStore.applyChips(q, chips, labels: allLabels,
+                                                 keepIds: keepIds, starKeepIds: starKeepIds)
                         if let activeAccount { q = q.filter(Column("accountId") == activeAccount) }
                         let inbound = MailStore.usesInboundSort(for: view)
                         inboundSort = inbound
@@ -2927,6 +2948,7 @@ struct ComposeRequest: Identifiable {
         let activeAccount = activeAccountId
         let keepIds = Array(readStateKeepIds)
         let starKeepIds = Array(starStateKeepIds)
+        let allLabels = labelsByAccount.values.flatMap { $0 }
         let savedViewsSnapshot = savedViews
         let activeVIP = activeVIPEmails
         let pool = db
@@ -2942,11 +2964,12 @@ struct ComposeRequest: Identifiable {
             ) {
                 try await pool.read { db -> (page: [MailThread], hasMore: Bool) in
                     var q = MailStore.baseQuery(for: view, savedViews: savedViewsSnapshot,
-                                                keepIds: keepIds, starKeepIds: starKeepIds)
+                                                labels: allLabels, keepIds: keepIds, starKeepIds: starKeepIds)
                     if chips.showArchived || chips.showSent {
                         q = MailStore.widen(q, for: view, archived: chips.showArchived, sent: chips.showSent)
                     }
-                    q = MailStore.applyChips(q, chips, keepIds: keepIds, starKeepIds: starKeepIds)
+                    q = MailStore.applyChips(q, chips, labels: allLabels,
+                                             keepIds: keepIds, starKeepIds: starKeepIds)
                     if let activeAccount { q = q.filter(Column("accountId") == activeAccount) }
                     let inbound = MailStore.usesInboundSort(for: view)
                     q = q.filter(sql: ThreadListPaging.olderThanSQL(inboundSort: inbound),
@@ -3000,10 +3023,18 @@ struct ComposeRequest: Identifiable {
 
     private var serverSearchTask: Task<Void, Never>?
     var serverSearching: Bool { serverSearchTask != nil }
+    /// What the last "Search all of Gmail" found, while its query is on screen.
+    private var serverSearchMatches: ServerSearchMatches?
+
+    /// See `SearchHint`.
+    var searchHint: String? {
+        SearchHint.text(for: committedSearch, hasGmailMatches: serverSearchMatches != nil)
+    }
 
     /// Local search only covers cached mail (within the sync window). This
     /// pulls matching messages straight from Gmail so a search can reach older
-    /// mail, then reloads. Gmail's query syntax matches the app's operators, so
+    /// mail, then reloads with those threads added to the local matches
+    /// (`ServerSearchMatches`). Gmail's query syntax matches the app's operators, so
     /// the raw search text is passed through as the query.
     func searchAllGmail() {
         let query = committedSearch.trimmingCharacters(in: .whitespaces)
@@ -3014,8 +3045,12 @@ struct ComposeRequest: Identifiable {
                 endSyncStatus(progress)
                 serverSearchTask = nil
             }
-            _ = await pullServerSearchMatches(query: query)
+            let found = await pullServerSearchMatches(query: query, limitPerAccount: true)
             guard !Task.isCancelled, !isShuttingDown else { return }
+            serverSearchMatches = ServerSearchMatches.recording(
+                found, query: query,
+                search: committedSearch.trimmingCharacters(in: .whitespaces),
+                current: serverSearchMatches)
             reloadThreads()
             rebuildContacts()
         }
@@ -3028,8 +3063,11 @@ struct ComposeRequest: Identifiable {
     /// No-ops in demo mode. Per-account errors set `lastError` and continue so
     /// one bad token doesn't hide hits from other accounts. Used by MCP
     /// `search_threads` when the local FTS window has nothing for a query.
+    /// `limitPerAccount`: return up to `limit` ids for each account, so the
+    /// first account's hits do not push out the others'.
     @discardableResult
-    func pullServerSearchMatches(query: String, limit: Int = 50) async -> [String] {
+    func pullServerSearchMatches(query: String, limit: Int = 50,
+                                 limitPerAccount: Bool = false) async -> [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isShuttingDown, !q.isEmpty, !demoMode else { return [] }
         let targets = activeAccountId.map { [$0] } ?? accounts.map(\.id)
@@ -3051,7 +3089,7 @@ struct ComposeRequest: Identifiable {
                 if !Task.isCancelled { lastError = error.localizedDescription }
             }
         }
-        return Array(ordered.prefix(max(limit, 0)))
+        return limitPerAccount ? ordered : Array(ordered.prefix(max(limit, 0)))
     }
 
     /// Layers the full FilterChips set onto a thread query. Shared by the live
@@ -3063,8 +3101,11 @@ struct ComposeRequest: Identifiable {
     /// unread-only filter), so the row doesn't vanish under your cursor.
     /// `starKeepIds` are the same idea for star-gated membership: just-unstarred
     /// threads under category hide / starred-only filters.
+    /// `labels` are every account's labels: the label chip holds a bare Gmail
+    /// id, which must not match another account's label with the same id.
     // nonisolated: pure query builder — safe to call from DatabasePool.read.
     nonisolated static func applyChips(_ query: QueryInterfaceRequest<MailThread>, _ chips: FilterChips,
+                           labels: [LabelRow],
                            keepIds: [String] = [],
                            starKeepIds: [String] = []) -> QueryInterfaceRequest<MailThread> {
         var q = query
@@ -3097,7 +3138,11 @@ struct ComposeRequest: Identifiable {
         if chips.unreadOnly { q = q.filter(Column("isUnread") == true || keepIds.contains(Column("id"))) }
         if chips.readOnly { q = q.filter(Column("isUnread") == false || keepIds.contains(Column("id"))) }
         if let labelId = chips.labelId {
-            if chips.labelExclude {
+            let known = AccountLabel.matching(
+                chipLabelId: labelId, name: chips.labelName, in: labels)
+            if !known.isEmpty {
+                q = AccountLabel.filter(q, anyOf: known, exclude: chips.labelExclude)
+            } else if chips.labelExclude {
                 if labelId.hasPrefix("Label_") {
                     q = q.filter(sql: """
                         NOT EXISTS (SELECT 1 FROM thread_label
@@ -3159,6 +3204,7 @@ struct ComposeRequest: Identifiable {
     }
 
     nonisolated private static func baseQuery(for view: MailboxView, savedViews: [SavedView],
+                                  labels: [LabelRow],
                                   keepIds: [String] = [],
                                   starKeepIds: [String] = []) -> QueryInterfaceRequest<MailThread> {
         var q = MailThread.all()
@@ -3180,7 +3226,8 @@ struct ComposeRequest: Identifiable {
             q = q.filter((Column("isStarred") == true || starKeepIds.contains(Column("id")))
                          && Column("inTrash") == false)
         case .snoozed:
-            q = q.filter(Column("snoozeUntil") != nil && Column("snoozeUntil") > now && Column("inTrash") == false)
+            q = q.filter(Column("snoozeUntil") != nil && Column("snoozeUntil") > now
+                         && Column("inTrash") == false && Column("inSpam") == false)
         case .labels:
             // Any user label via junction (Label_*); system labels never match.
             q = q.filter(sql: """
@@ -3221,7 +3268,8 @@ struct ComposeRequest: Identifiable {
                     q = q.filter(Column("isStarred") == true
                                  || starKeepIds.contains(Column("id")))
                 }
-                q = applyChips(q, chips, keepIds: keepIds, starKeepIds: starKeepIds)
+                q = applyChips(q, chips, labels: labels,
+                               keepIds: keepIds, starKeepIds: starKeepIds)
                 break
             }
             // Legacy path: views built in the ViewEditor form (structured fields).
@@ -3739,7 +3787,9 @@ struct ComposeRequest: Identifiable {
                            openCompose(ComposeRequest(
                                replyTo: msg, forward: true))
                        }
-        case .label: if selectedThread != nil { openLabelPicker() }
+        case .label:
+            if !checkedThreadIds.isEmpty { openLabelPickerForChecked() }
+            else if selectedThread != nil { openLabelPicker() }
         case .undo: if let undo = undoAction { undo.undo() }
         case .compose: openCompose(ComposeRequest(replyTo: nil))
         }
@@ -3759,66 +3809,105 @@ struct ComposeRequest: Identifiable {
         labelsByAccount[accountId] ?? []
     }
 
-    /// The picker's filtered list for a thread — shared by LabelPicker (rows)
-    /// and the window key monitor (space-to-toggle), so both always agree on
-    /// which label is highlighted. Matching is per whitespace token, using
-    /// locale-aware case/diacritic-insensitive comparison.
-    func labelPickerLabels(for thread: MailThread) -> [LabelRow] {
-        userLabels(forAccount: thread.accountId)
+    /// The threads the open picker acts on: the checked ones, else the
+    /// focused one.
+    var labelPickerTargets: [MailThread] {
+        guard let fixed = labelPicker.bulkTargets else { return selectedThread.map { [$0] } ?? [] }
+        let ids = Set(fixed.map(\.id))
+        let live = Dictionary(threads.lazy.filter { ids.contains($0.id) }.map { ($0.id, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        return fixed.map { live[$0.id] ?? $0 }
+    }
+
+    /// The picker's filtered rows — shared by LabelPicker and the window key
+    /// monitor, so both always agree on which label is highlighted. Matching
+    /// is per whitespace token, using locale-aware case/diacritic-insensitive
+    /// comparison.
+    func labelPickerChoices(for targets: [MailThread]) -> [LabelAssignment.Choice] {
+        LabelAssignment.choices(for: targets, labelsByAccount: labelsByAccount)
             .filter { LabelSearch.matches($0.name, query: labelPicker.query) }
     }
 
     /// The "Create <query>" row's label name: the trimmed query, when it
-    /// wouldn't duplicate an existing label on the thread's account.
-    func labelPickerCreateName(for thread: MailThread) -> String? {
-        let name = labelPicker.query.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return nil }
-        let exists = userLabels(forAccount: thread.accountId)
-            .contains { $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
-        return exists ? nil : name
+    /// wouldn't duplicate an existing label on a target's account.
+    func labelPickerCreateName(for targets: [MailThread]) -> String? {
+        LabelAssignment.createName(query: labelPicker.query, threads: targets,
+                                   labelsByAccount: labelsByAccount)
     }
 
-    /// Creates the label on the thread's account, then applies it. The new
+    /// Return, or Space after the arrows: toggle the highlighted label, or
+    /// create the typed one.
+    func activateHighlightedLabel() {
+        let targets = labelPickerTargets
+        guard !targets.isEmpty else { return }
+        let choices = labelPickerChoices(for: targets)
+        let createName = labelPickerCreateName(for: targets)
+        let rowCount = choices.count + (createName != nil ? 1 : 0)
+        let idx = min(labelPicker.highlight, max(rowCount - 1, 0))
+        if let choice = choices[safe: idx] {
+            pickLabel(choice, for: targets)
+        } else if let createName {
+            createLabelAndApply(name: createName, targets: targets)
+        }
+    }
+
+    func pickLabel(_ choice: LabelAssignment.Choice, for targets: [MailThread]) {
+        if labelPicker.bulkTargets != nil {
+            toggleLabel(name: choice.name, labelIds: choice.labelIds, onChecked: targets)
+        } else if let thread = targets.first, let labelId = choice.labelIds[thread.accountId] {
+            toggleLabel(thread, labelId: labelId)
+        }
+    }
+
+    /// Creates the label on every target's account, then applies it. The new
     /// label lands highlighted in the (re-emptied) picker list so the applied
-    /// checkmark is visible.
-    func createLabelAndApply(name: String, thread: MailThread) {
+    /// checkmark is visible. An account where Gmail refuses keeps its threads
+    /// unlabeled, and the notice says so.
+    func createLabelAndApply(name: String, targets: [MailThread]) {
         guard !demoMode else {
             showNotice("Creating labels is disabled in the demo inbox")
             return
         }
-        let accountId = thread.accountId
-        let client = client(for: accountId)
+        let isBulk = labelPicker.bulkTargets != nil
         Task {
-            do {
-                let l = try await client.createLabel(name: name)
-                await MainActor.run {
-                    try? self.db.write { db in
+            var created: [String: String] = [:]
+            for accountId in LabelAssignment.accounts(of: targets) {
+                do {
+                    let l = try await client(for: accountId).createLabel(name: name)
+                    try? await db.write { db in
                         try LabelRow(id: "\(accountId):\(l.id)", accountId: accountId,
                                      gmailLabelId: l.id, name: l.name, type: l.type ?? "user",
                                      color: l.color?.backgroundColor).save(db)
                     }
-                    self.reloadAccounts()
-                    self.labelPicker.query = ""
-                    if let idx = self.userLabels(forAccount: accountId)
-                        .firstIndex(where: { $0.gmailLabelId == l.id }) {
-                        self.labelPicker.highlight = idx
-                    }
-                    self.toggleLabel(thread, labelId: l.id)
+                    created[accountId] = l.id
+                } catch {
+                    lastError = error.localizedDescription
                 }
-            } catch {
-                await MainActor.run { self.lastError = error.localizedDescription }
+            }
+            guard !created.isEmpty else { return }
+            reloadAccounts()
+            labelPicker.query = ""
+            if let idx = labelPickerChoices(for: targets).firstIndex(where: {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) {
+                labelPicker.highlight = idx
+            }
+            if isBulk {
+                toggleLabel(name: name, labelIds: created, onChecked: targets)
+            } else if let thread = targets.first, let labelId = created[thread.accountId] {
+                toggleLabel(thread, labelId: labelId)
             }
         }
     }
 
     /// When the query matches a label that only exists on a *different*
     /// account, name it so the miss isn't silent (labels apply per account).
-    func labelPickerOtherAccountMatch(excluding accountId: String) -> LabelRow? {
+    func labelPickerOtherAccountMatch(excluding accountIds: [String]) -> LabelRow? {
         guard !labelPicker.query.trimmingCharacters(in: .whitespaces).isEmpty,
               accounts.count > 1 else { return nil }
-        let localNames = Set(userLabels(forAccount: accountId).map { $0.name.lowercased() })
+        let localNames = Set(accountIds.flatMap(userLabels(forAccount:)).map { $0.name.lowercased() })
         return labelsByAccount
-            .filter { $0.key != accountId }
+            .filter { !accountIds.contains($0.key) }
             .values.flatMap { $0 }
             .first { label in
                 !localNames.contains(label.name.lowercased())

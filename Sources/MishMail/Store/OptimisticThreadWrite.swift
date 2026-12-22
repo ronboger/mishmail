@@ -78,14 +78,26 @@ enum OptimisticThreadWrite {
     /// replay that was dropped). Optimistic edits change only the thread row;
     /// message rows keep Gmail's last known labels. Re-deriving the thread
     /// from its messages therefore restores exactly what Gmail holds.
+    ///
+    /// Gmail does not know the snooze. `endedSnooze` is the wake date the
+    /// rejected edit cleared; it comes back when it is still ahead and the
+    /// thread is again archived mail with no newer snooze.
     static func rederiveOrDelete(
-        _ db: Database, threadId: String, accountId: String
+        _ db: Database, threadId: String, accountId: String,
+        endedSnooze: Date? = nil, now: Date = Date()
     ) throws {
         let hasMessages = try Message
             .filter(Column("threadId") == threadId)
             .fetchCount(db) > 0
         if hasMessages {
             try SyncEngine.deriveThreads(db, for: [threadId], accountId: accountId)
+            if let endedSnooze, endedSnooze > now {
+                try db.execute(sql: """
+                    UPDATE thread SET snoozeUntil = ?
+                    WHERE id = ? AND snoozeUntil IS NULL
+                      AND inInbox = 0 AND inTrash = 0 AND inSpam = 0
+                    """, arguments: [endedSnooze, threadId])
+            }
         } else {
             _ = try MailThread.deleteOne(db, key: threadId)
             try ThreadLabels.rewrite(db, threadId: threadId, labelIds: "")

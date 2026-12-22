@@ -188,7 +188,8 @@ final class ThreadUndoTests: XCTestCase {
             for group in groups {
                 for base in group.threads {
                     var restored = base
-                    ThreadUndo.restore(.trash, wasInInbox: group.wasInInbox, &restored)
+                    ThreadUndo.restore(.trash, wasInInbox: group.wasInInbox,
+                                       snoozeUntil: nil, &restored)
                     try OptimisticThreadWrite.updateChangedColumns(db, from: base, to: restored)
                 }
             }
@@ -211,7 +212,8 @@ final class ThreadUndoTests: XCTestCase {
             for group in ThreadUndo.undoGroups(acted: acted, originals: originals) {
                 for base in group.threads {
                     var restored = base
-                    ThreadUndo.restore(action, wasInInbox: group.wasInInbox, &restored)
+                    ThreadUndo.restore(action, wasInInbox: group.wasInInbox,
+                                       snoozeUntil: nil, &restored)
                     try OptimisticThreadWrite.updateChangedColumns(db, from: base, to: restored)
                 }
             }
@@ -224,5 +226,51 @@ final class ThreadUndoTests: XCTestCase {
 
     func testUndoGroupsDropEmptyGroups() {
         XCTAssertTrue(ThreadUndo.undoGroups(acted: [], originals: []).isEmpty)
+    }
+
+    // MARK: - Snoozed threads
+
+    /// A snoozed thread as the app stores it: Gmail lost INBOX, the wake
+    /// date is local.
+    private func snoozedThread(_ q: DatabaseQueue, until: Date) throws -> MailThread {
+        try q.write { db in
+            try db.execute(sql: "UPDATE thread SET snoozeUntil = ?", arguments: [until])
+        }
+        return try thread(q)
+    }
+
+    func testArchiveTrashAndSpamEndTheSnoozeAndUndoRestoresIt() throws {
+        for action: ThreadUndo.Action in [.archive, .trash, .spam] {
+            let q = try makeDB(threads: [("t1", "Label_1")])
+            let original = try snoozedThread(q, until: pick)
+            let plan = ThreadUndo.plan(action, original: original)
+            try q.write { db in
+                try OptimisticThreadWrite.updateChangedColumns(db, from: original, to: plan.acted)
+            }
+            XCTAssertNil(try thread(q).snoozeUntil, "\(action)")
+            // A sync that derives the thread again does not bring it back.
+            try q.write { db in
+                try SyncEngine.deriveThreads(db, for: [original.id], accountId: self.account)
+            }
+            XCTAssertNil(try thread(q).snoozeUntil, "\(action)")
+
+            try q.write { db in
+                try OptimisticThreadWrite.updateChangedColumns(
+                    db, from: plan.acted, to: plan.restored)
+            }
+            let row = try thread(q)
+            XCTAssertEqual(row.snoozeUntil, pick, "\(action)")
+            XCTAssertFalse(row.inInbox, "\(action)")
+            XCTAssertFalse(row.inTrash, "\(action)")
+            XCTAssertFalse(row.inSpam, "\(action)")
+        }
+    }
+
+    func testUndoOfASecondSnoozeGoesBackToTheFirstDate() throws {
+        let q = try makeDB(threads: [("t1", "Label_1")])
+        let original = try snoozedThread(q, until: pick)
+        let plan = ThreadUndo.plan(.snooze(until: pick.addingTimeInterval(86_400)),
+                                   original: original)
+        XCTAssertEqual(plan.restored.snoozeUntil, pick)
     }
 }
