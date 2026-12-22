@@ -71,10 +71,13 @@ private struct OutboxRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "wifi.slash")
+            let missing = draft.missingAttachments
+            Image(systemName: missing.isEmpty ? "wifi.slash" : "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(missing.isEmpty ? Color.secondary : Color.orange)
                 .frame(width: 16)
+                .help(missing.isEmpty ? "Saved offline" : MissingAttachment.chipLabel(missing)
+                      + " — open the draft to retry or remove them")
 
             Text(recipients.isEmpty ? "(no recipients)" : recipients)
                 .font(.system(size: 13, weight: .semibold))

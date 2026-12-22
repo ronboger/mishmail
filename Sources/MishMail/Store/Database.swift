@@ -357,7 +357,26 @@ struct ScheduledSend: Codable, Identifiable, Hashable, FetchableRecord, Persista
     /// Stable RFC 2822 id used to deduplicate a replay after an ambiguous
     /// network timeout. Empty only for rows created before v40.
     var messageId: String = ""
+    /// Message-ID of an earlier attempt that may have reached Gmail (v48).
+    /// Empty when there was none (see `ResendPolicy`).
+    var attemptedMessageId: String = ""
     mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
+
+    /// Record the attempt before it starts, so a crash or a manual resend
+    /// during a retry wait still knows about it.
+    static func markAttempted(_ db: Database, id: Int64) throws {
+        try db.execute(
+            sql: "UPDATE scheduledSend SET attemptedMessageId = messageId WHERE id = ?",
+            arguments: [id])
+    }
+
+    /// Remove a row and return it as stored. The caller's copy can be older
+    /// than an attempt the due-sweep recorded.
+    static func take(_ db: Database, id: Int64) throws -> ScheduledSend? {
+        guard let row = try ScheduledSend.filter(Column("id") == id).fetchOne(db) else { return nil }
+        _ = try ScheduledSend.deleteOne(db, key: id)
+        return row
+    }
 
     /// Effective From address for MIME (send-as or the mailbox primary).
     var effectiveFromEmail: String {
@@ -503,10 +522,17 @@ struct LocalDraft: Codable, Identifiable, Hashable, FetchableRecord, Persistable
     var attachmentsJSON: Data
     var createdAt: Date
     var updatedAt: Date
+    /// Files that belong to this draft but are not in `attachmentsJSON`
+    /// (v48). While any are left the row must not replace the Gmail draft.
+    var missingAttachmentsJSON: Data = MissingAttachment.encode([])
     mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
 
     var effectiveFromEmail: String {
         fromEmail.isEmpty ? accountId : fromEmail
+    }
+
+    var missingAttachments: [MissingAttachment] {
+        MissingAttachment.decode(missingAttachmentsJSON)
     }
 
     var attachments: [MIMEBuilder.Attachment] {
@@ -2170,6 +2196,21 @@ final class AppDatabase: @unchecked Sendable {
             try db.alter(table: "message") { t in
                 t.add(column: "deliveredTo", .text)
             }
+        }
+
+        // v48: compose safety. An Outbox draft records files it could not
+        // load, and a scheduled send records an attempt with an unknown
+        // outcome. Older scheduled rows did not record attempts, so each
+        // counts as attempted: one extra lookup, never a duplicate.
+        m.registerMigration("v48") { db in
+            try db.alter(table: "localDraft") { t in
+                t.add(column: "missingAttachmentsJSON", .blob).notNull()
+                    .defaults(to: Data("[]".utf8))
+            }
+            try db.alter(table: "scheduledSend") { t in
+                t.add(column: "attemptedMessageId", .text).notNull().defaults(to: "")
+            }
+            try db.execute(sql: "UPDATE scheduledSend SET attemptedMessageId = messageId")
         }
         return m
     }

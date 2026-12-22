@@ -1349,7 +1349,7 @@ enum QuotedReply {
 /// Builds RFC 2822 messages for sending/replying, optionally multipart/mixed
 /// with attachments.
 enum MIMEBuilder {
-    struct Attachment: Codable {
+    struct Attachment: Codable, Equatable {
         let filename: String
         let mimeType: String
         let data: Data

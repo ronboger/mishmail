@@ -15,6 +15,12 @@ enum DraftSavePolicy {
         closing || OfflinePolicy.shouldDefer(error)
     }
 
+    /// Whether a save may go to Gmail at all. A Gmail save replaces the old
+    /// draft, so it waits while files of that draft are known to be missing.
+    static func uploads(isOffline: Bool, missing: [MissingAttachment]) -> Bool {
+        !isOffline && missing.isEmpty
+    }
+
     /// A kept draft flips the app to offline only for a connectivity failure.
     /// A rejection arrives over a working network.
     static func marksOffline(_ error: Error) -> Bool {

@@ -67,6 +67,11 @@ final class DatabaseMigrationTests: XCTestCase {
                           "v20 must add fromEmail on scheduledSend")
             XCTAssertTrue(scheduledCols.contains("messageId"),
                           "v40 must add stable messageId on scheduledSend")
+            XCTAssertTrue(scheduledCols.contains("attemptedMessageId"),
+                          "v48 must add attemptedMessageId on scheduledSend")
+            let localDraftCols = try db.columns(in: "localDraft").map(\.name)
+            XCTAssertTrue(localDraftCols.contains("missingAttachmentsJSON"),
+                          "v48 must add missingAttachmentsJSON on localDraft")
             let updateTriggerSQL = try String.fetchOne(db, sql:
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = '__message_fts_au'") ?? ""
             XCTAssertTrue(updateTriggerSQL.contains("AFTER UPDATE OF subject, fromHeader, toHeader, ccHeader"),

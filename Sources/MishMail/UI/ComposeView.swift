@@ -46,6 +46,14 @@ struct ComposeView: View {
     @State private var prefilledAttachmentNames: [String] = []
     /// Original attachments still downloading (forwards) — send waits.
     @State private var loadingAttachments = false
+    /// Files that belong here but are not in `restoredAttachments`: still
+    /// downloading, or failed. Until this is empty a save must not replace
+    /// the Gmail draft, and Send refuses.
+    @State private var missingAttachments: [MissingAttachment] = []
+    /// The download in flight, so a save joins it instead of starting another.
+    @State private var attachmentLoad: Task<MissingAttachment.Load, Never>?
+    /// Error text the last download put in `error`; cleared once files load.
+    @State private var attachmentLoadError: String?
     /// Slash trigger: highlighted row in the `/` picker (by stable list id),
     /// and whether the user Esc-dismissed the current token (cleared when the
     /// token goes away).
@@ -381,8 +389,14 @@ struct ComposeView: View {
         [fromAccountId, fromEmail, toTokens.joined(separator: ","), ccTokens.joined(separator: ","),
          bccTokens.joined(separator: ","), subject, fullBody,
          attachmentURLs.map(\.lastPathComponent).joined(separator: "|"),
-         restoredAttachments.map(\.filename).joined(separator: "|")]
+         loadedFilesFingerprint]
             .joined(separator: "\u{1e}")
+    }
+
+    /// Loaded chips plus what is still missing: removing either is an edit.
+    private var loadedFilesFingerprint: String {
+        (restoredAttachments.map(\.filename) + missingAttachments.map { "\($0)" })
+            .joined(separator: "|")
     }
 
     private var aiInputFingerprint: String {
@@ -462,8 +476,7 @@ struct ComposeView: View {
             draftStatus = .idle
             return
         }
-        let fingerprint = contentFingerprint
-        if fingerprint == lastSavedFingerprint {
+        if contentFingerprint == lastSavedFingerprint {
             draftStatus = localDraft != nil ? .savedOffline : .saved
             // Already on the server — still sync on dismiss so Drafts/thread UI
             // pick up a silent autosave that never called sync().
@@ -475,24 +488,32 @@ struct ComposeView: View {
         // Show Saving… for both autosave and dismiss-path saves so offline
         // ✕/Esc doesn't look hung while URLSession waits (N2).
         draftStatus = .saving
-        // Best effort on the files: an unreadable pick shouldn't lose the text.
-        let attachments = (try? collectAttachments()) ?? restoredAttachments
-        // Closed while the prefilled files were still downloading: their
-        // chips aren't in yet, so re-fetch them before saving — otherwise
-        // the re-saved draft would silently drop them.
-        let pendingSources: [Message] = {
-            guard loadingAttachments else { return [] }
-            if let draft = liveDraft { return [draft] }
-            if request.forward, let original {
-                if request.forwardAll {
-                    let thread = ForwardComposer.forwardableMessages(
-                        store.messages(inThread: original.threadId))
-                    return thread.isEmpty ? [original] : thread
-                }
-                return [original]
+        // Files still downloading, or that failed before: wait or try again.
+        // Without them the re-saved draft would silently drop the files.
+        // Offline, save the text now; the Outbox row records what is missing.
+        // An autosave after a failed download does the same: the text must not
+        // wait on a slow retry, and files that arrive trigger the next save.
+        var load = MissingAttachment.Load()
+        if !store.isOffline, missingAttachments.contains(where: { $0.messageId != nil }) {
+            if silent, attachmentLoadError != nil {
+                startMissingAttachmentLoad()
+            } else {
+                load = await loadMissingAttachments().value
             }
-            return []
-        }()
+        }
+        let fingerprint = contentFingerprint
+        // Best effort on the files: an unreadable pick shouldn't lose the
+        // text, but it must not replace a draft that has the file either.
+        let picked = readPickedFiles()
+        if !picked.unreadable.isEmpty {
+            error = MissingAttachment.unreadableMessage(picked.unreadable)
+        }
+        // The download already updated the card if it is still mounted;
+        // applying it again adds nothing then.
+        let restored = MissingAttachment.applying(
+            load, missing: missingAttachments, files: restoredAttachments)
+        let atts = restored.files + picked.files
+        let missing = restored.missing + picked.unreadable.map { .file($0) }
         let (apiAccount, identity, to, cc, bcc, subj, body, old) =
             (fromAccountId, fromEmail,
              toTokens.joined(separator: ", "), ccTokens.joined(separator: ", "),
@@ -501,10 +522,6 @@ struct ComposeView: View {
         // Like the send path, a forward's original rides along so the
         // draft keeps its HTML formatting (it won't thread the draft).
         let (reply, isForward) = (request.replyTo, request.forward)
-        var atts = attachments
-        for source in pendingSources {
-            atts = ((try? await store.loadAttachments(for: source)) ?? []) + atts
-        }
         // Send, schedule, or discard can claim this draft while attachments load.
         if ComposeFinish.dropsLateDraftSave(finish) { return }
         // Demo: never claim "Draft saved" — close uses non-silent for the notice.
@@ -523,7 +540,9 @@ struct ComposeView: View {
                                                to: to, cc: cc, bcc: bcc, subject: subj,
                                                body: body, replyTo: reply, forward: isForward,
                                                forwardAll: request.forwardAll,
-                                               attachments: atts, replacing: old,
+                                               attachments: atts,
+                                               missingAttachments: missing,
+                                               replacing: old,
                                                local: localDraft,
                                                silent: silent,
                                                syncAfter: syncAfter,
@@ -644,16 +663,31 @@ struct ComposeView: View {
     /// Everything attached right now, data loaded: chips carried in from a
     /// forward/undo/draft plus files picked in this session.
     private func collectAttachments() throws -> [MIMEBuilder.Attachment] {
-        var attachments = restoredAttachments
+        let picked = readPickedFiles()
+        if let error = picked.error { throw error }
+        return restoredAttachments + picked.files
+    }
+
+    /// Files picked in this session, and the names of any that no longer read.
+    private func readPickedFiles()
+        -> (files: [MIMEBuilder.Attachment], unreadable: [String], error: Error?) {
+        var files: [MIMEBuilder.Attachment] = []
+        var unreadable: [String] = []
+        var firstError: Error?
         for url in attachmentURLs {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            let data = try Data(contentsOf: url)
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                ?? "application/octet-stream"
-            attachments.append(.init(filename: url.lastPathComponent, mimeType: mime, data: data))
+            do {
+                let data = try Data(contentsOf: url)
+                let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                    ?? "application/octet-stream"
+                files.append(.init(filename: url.lastPathComponent, mimeType: mime, data: data))
+            } catch {
+                unreadable.append(url.lastPathComponent)
+                firstError = firstError ?? error
+            }
         }
-        return attachments
+        return (files, unreadable, firstError)
     }
 
     var body: some View {
@@ -766,9 +800,7 @@ struct ComposeView: View {
         .onChange(of: attachmentURLs) { scheduleAutosave() }
         // Dropped files land in restoredAttachments; chip removal must also
         // dirty the draft so a discarded drop doesn't reappear after restart.
-        .onChange(of: restoredAttachments.map(\.filename).joined(separator: "|")) {
-            scheduleAutosave()
-        }
+        .onChange(of: loadedFilesFingerprint) { scheduleAutosave() }
         .onChange(of: store.accounts) {
             // Accounts can finish loading after the card appears — backfill From.
             if fromEmail.isEmpty { ensureFromSelection() }
@@ -1249,7 +1281,8 @@ struct ComposeView: View {
                 Spacer(minLength: 0)
             }
 
-            if !attachmentURLs.isEmpty || !restoredAttachments.isEmpty || loadingAttachments {
+            if !attachmentURLs.isEmpty || !restoredAttachments.isEmpty || loadingAttachments
+                || !missingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
                         if loadingAttachments {
@@ -1259,6 +1292,8 @@ struct ComposeView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.horizontal, 8).padding(.vertical, 4)
+                        } else if !missingAttachments.isEmpty {
+                            missingAttachmentsChip
                         }
                         ForEach(Array(restoredAttachments.enumerated()), id: \.offset) { idx, att in
                             HStack(spacing: 4) {
@@ -1716,6 +1751,9 @@ struct ComposeView: View {
             subject = r.subject
             setBody(r.body, caretUTF16: 0)
             restoredAttachments = r.attachments
+            // An Outbox draft remembers files it was saved without.
+            missingAttachments = request.localDraft?.missingAttachments ?? []
+            startMissingAttachmentLoad()
             initialBody = ""   // an undone send always counts as content
             focusBody()
             return
@@ -1871,32 +1909,74 @@ struct ComposeView: View {
     /// arrive async; Send holds until the download finishes, and they don't
     /// count as authored content for the save-on-close heuristic.
     private func prefillAttachments(of messages: [Message]) {
-        let sources = messages.filter(\.hasAttachment)
-        guard !sources.isEmpty else { return }
+        missingAttachments = messages.filter(\.hasAttachment).map { .message($0.id) }
+        startMissingAttachmentLoad()
+    }
+
+    private func startMissingAttachmentLoad() {
+        guard missingAttachments.contains(where: { $0.messageId != nil }) else { return }
+        _ = loadMissingAttachments()
+    }
+
+    /// Download what `missingAttachments` lists, or join the download in
+    /// flight. Sources that fail stay listed, so a later save tries again.
+    private func loadMissingAttachments() -> Task<MissingAttachment.Load, Never> {
+        if let attachmentLoad { return attachmentLoad }
         loadingAttachments = true
-        Task {
-            var collected: [MIMEBuilder.Attachment] = []
-            var lastError: String?
-            for message in sources {
-                do {
-                    collected.append(contentsOf: try await store.loadAttachments(for: message))
-                } catch {
-                    lastError = error.localizedDescription
-                }
+        let wanted = missingAttachments
+        let task = Task { @MainActor in
+            let load = await store.loadMissingAttachments(wanted)
+            let before = restoredAttachments.count
+            let result = MissingAttachment.applying(
+                load, missing: missingAttachments, files: restoredAttachments)
+            restoredAttachments = result.files
+            missingAttachments = result.missing
+            prefilledAttachmentNames += result.files.dropFirst(before).map(\.filename)
+            if let shown = attachmentLoadError, error == shown { error = nil }
+            attachmentLoadError = nil
+            // Surface partial failures too — a 5-message Forward all with
+            // one bad attachment should not look like a clean success.
+            if let failure = load.error?.localizedDescription {
+                let text = load.loaded.isEmpty
+                    ? "Couldn't load the attachments: \(failure)"
+                    : "Some attachments couldn't be loaded: \(failure)"
+                error = text
+                attachmentLoadError = text
             }
-            await MainActor.run {
-                restoredAttachments.append(contentsOf: collected)
-                prefilledAttachmentNames = restoredAttachments.map(\.filename)
-                // Surface partial failures too — a 5-message Forward all with
-                // one bad attachment should not look like a clean success.
-                if let lastError {
-                    self.error = collected.isEmpty
-                        ? "Couldn't load the attachments: \(lastError)"
-                        : "Some attachments couldn't be loaded: \(lastError)"
-                }
-                loadingAttachments = false
-            }
+            loadingAttachments = false
+            attachmentLoad = nil
+            return load
         }
+        attachmentLoad = task
+        return task
+    }
+
+    /// Stands in for files that did not load. Remove is the user's decision
+    /// to go on without them; until then the saved draft keeps them.
+    private var missingAttachmentsChip: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.caption)
+                .foregroundStyle(.orange)
+            Text(MissingAttachment.chipLabel(missingAttachments)).font(.caption)
+            if missingAttachments.contains(where: { $0.messageId != nil }) {
+                Button("Retry") { startMissingAttachmentLoad() }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .pmHitTarget()
+            }
+            Button {
+                missingAttachments = []
+                if let shown = attachmentLoadError, error == shown { error = nil }
+                attachmentLoadError = nil
+            } label: { Image(systemName: "xmark.circle.fill").font(.caption2) }
+                .buttonStyle(.plain)
+                .pmHitTarget()
+                .help("Continue without these files")
+                .accessibilityLabel("Continue without the files that are not loaded")
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Color.orange.opacity(0.14), in: Capsule())
+        .accessibilityIdentifier("composeMissingAttachments")
     }
 
     private func prefillAttachments(of message: Message) {
@@ -2702,9 +2782,13 @@ struct ComposeView: View {
         guard !toTokens.isEmpty || !bccTokens.isEmpty else { return nil }
 
         error = nil
+        guard missingAttachments.isEmpty else {
+            error = MissingAttachment.sendBlockedMessage
+            return nil
+        }
         do {
             let attachments = try collectAttachments()
-            return MailStore.PendingSend(
+            var pending = MailStore.PendingSend(
                 accountId: fromAccountId,
                 fromEmail: fromEmail,
                 to: toTokens.joined(separator: ", "),
@@ -2718,6 +2802,10 @@ struct ComposeView: View {
                 attachments: attachments,
                 // Live autosave chain — not the original editDraft only (B1).
                 replacingDraft: liveDraft)
+            // An undone, scheduled or failed send keeps its identity, so an
+            // earlier copy in Gmail is found before this one goes out.
+            if let restored = request.restore { pending.continueSend(of: restored) }
+            return pending
         } catch {
             self.error = error.localizedDescription
             return nil
