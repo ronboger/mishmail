@@ -827,10 +827,7 @@ struct ContentView: View {
         } else if store.selectedView == .outbox {
             OutboxListView()
         } else {
-            VStack(spacing: 0) {
-                ThreadListView()
-                SearchHintBar()
-            }
+            ThreadListView()
         }
     }
 

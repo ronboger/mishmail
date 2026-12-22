@@ -394,6 +394,7 @@ struct ThreadListView: View {
             }
             FilterBar()
             Divider()
+            SearchHintBar()
             if !store.checkedThreadIds.isEmpty {
                 multiSelectBar
                 Divider()
@@ -483,6 +484,9 @@ struct ThreadListView: View {
                 .buttonStyle(.borderless)
             Button("Read/Unread") { store.toggleReadChecked() }
                 .buttonStyle(.borderless)
+            Button("Label") { store.perform(.label) }
+                .buttonStyle(.borderless)
+                .help("Label selected (\(store.keyBindings.key(for: .label)))")
             Button {
                 store.clearCheckedThreads()
             } label: {

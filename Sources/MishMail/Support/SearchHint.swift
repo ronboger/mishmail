@@ -1,6 +1,6 @@
 import Foundation
 
-/// The line under the results of a committed search that has operators only
+/// The line above the results of a committed search that has operators only
 /// Gmail can apply.
 enum SearchHint {
     /// Nil when the local cache answers the whole query, and once Gmail's own

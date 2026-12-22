@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Under the thread list during a committed search: says which operators
+/// Above the thread list during a committed search: says which operators
 /// only Gmail can apply, with the button that asks Gmail. Empty for every
 /// other search.
 struct SearchHintBar: View {
@@ -8,7 +8,6 @@ struct SearchHintBar: View {
 
     var body: some View {
         if let hint = store.searchHint {
-            Divider()
             HStack(spacing: 8) {
                 Image(systemName: "info.circle")
                     .font(.system(size: 11)).foregroundStyle(Color.notionAccent)
@@ -25,6 +24,7 @@ struct SearchHintBar: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(Color.notionAccent.opacity(0.08))
+            Divider()
         }
     }
 }

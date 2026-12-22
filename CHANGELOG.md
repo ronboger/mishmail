@@ -28,6 +28,25 @@ minor versions may still change behavior.
 - **Long lists respond faster.** Star, archive, load older mail, and a mailbox
   switch no longer rebuild every loaded row with its menu and swipe actions.
   In a demo inbox with 1,100 rows the pause is about half as long.
+- **A draft keeps its attachments when they do not download.** Editing such a
+  draft could delete its files for good. The draft now waits in the Outbox,
+  compose offers Retry or Remove, and Send does not leave files out.
+- **A retried message is not sent twice.** Send Now, and Edit then Send, check
+  Gmail for an earlier copy first. If the version from before your edits was
+  already sent, the edited message returns to compose.
+- One signed-out account no longer stops the upload of other accounts' offline
+  drafts.
+- **Search all of Gmail shows everything Gmail finds**, including matches in
+  message text (up to 50 messages per account).
+- **More Gmail search operators work:** `in:inbox`, `in:sent`, `in:drafts`,
+  `from:me`, `to:me`, `cc:`, `filename:`, `older_than:`, `newer_than:`,
+  `-word`, and `label:deal-flow` for "Deal Flow". Search says when an operator,
+  such as `larger:`, works only in Gmail.
+- **Label works on all checked conversations**, across accounts, with undo.
+- Archive, trash, and spam now end a snooze, so the conversation does not
+  return to the inbox.
+- A label filter no longer mixes mail from two accounts whose labels share an
+  id.
 
 ## [0.7.1] - 2026-12-08
 
