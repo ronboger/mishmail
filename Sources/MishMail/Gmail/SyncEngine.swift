@@ -113,6 +113,8 @@ actor SyncEngine {
                     forKey: WindowBackfill.listedKey(accountId: accountId))
                 UserDefaults.standard.set(
                     false, forKey: Self.starredBackfillKey(accountId: accountId))
+                UserDefaults.standard.removeObject(
+                    forKey: Self.spamBackfillKey(accountId: accountId))
             }
             try await db.write { [accountId] db in
                 try db.execute(
@@ -135,6 +137,8 @@ actor SyncEngine {
                 // window, which only the starred listing below finds.
                 UserDefaults.standard.set(
                     false, forKey: Self.starredBackfillKey(accountId: accountId))
+                UserDefaults.standard.removeObject(
+                    forKey: Self.spamBackfillKey(accountId: accountId))
                 let latest = try await fullBackfill(
                     reconcileCached: true, progress: progress)
                 try await commitHistoryId(latest)
@@ -186,6 +190,19 @@ actor SyncEngine {
             }
         }
 
+        // Gmail leaves spam out of every normal listing, so spam that arrived
+        // before the first sync is only found by its label. Newest first; the
+        // cap is enough because Gmail deletes spam after 30 days. Later spam
+        // comes with the history.
+        let spamKey = Self.spamBackfillKey(accountId: accountId)
+        if !UserDefaults.standard.bool(forKey: spamKey) {
+            let batch = try await fetchAll(
+                query: nil, labelIds: ["SPAM"], limit: Self.spamBackfillLimit,
+                progress: progress)
+            try await deriveThreads(for: batch.touchedKeys)
+            UserDefaults.standard.set(true, forKey: spamKey)
+        }
+
         // One-shot repair: older caches can hold a full body with hasAttachment=0
         // and zero attachment rows (metadata-wipe era, incomplete backfill, etc.).
         // Gmail's has:attachment list is the source of truth for which locals need
@@ -228,6 +245,12 @@ actor SyncEngine {
     static func starredBackfillKey(accountId: String) -> String {
         "backfill.starred.v2.\(accountId)"
     }
+
+    /// UserDefaults key for the one-time download of the Spam mailbox.
+    static func spamBackfillKey(accountId: String) -> String {
+        "backfill.spam.\(accountId)"
+    }
+    static let spamBackfillLimit = 500
 
     /// Makes STARRED on cached mail match Gmail's all-time starred listing.
     private func reconcileStars(listing: SystemLabelReconcile.Listing,
@@ -746,7 +769,7 @@ actor SyncEngine {
     /// `collectListedIds`: keep every listed id for the reconcile. Off by
     /// default so an ordinary pass does not hold a whole window of ids.
     @discardableResult
-    private func fetchAll(query: String?, limit: Int, countsCachedIds: Bool = true,
+    private func fetchAll(query: String?, labelIds: [String] = [], limit: Int, countsCachedIds: Bool = true,
                           collectListedIds: Bool = false,
                           progress: (@Sendable (String) -> Void)?) async throws -> FetchAllBatch {
         try await PerfMetrics.measureAsync(.syncFetchAll, meta: "limit=\(limit)") {
@@ -766,7 +789,8 @@ actor SyncEngine {
                 // Larger pages mean fewer list calls; capped at what is left
                 // of `limit` so a page never lists (and so downloads) past it.
                 let page = try await client.listMessages(
-                    query: query, pageToken: pageToken, maxResults: cap.pageSize)
+                    query: query, labelIds: labelIds, pageToken: pageToken,
+                    maxResults: cap.pageSize)
                 let refs = page.messages ?? []
                 let listedIds = refs.map(\.id)
                 if collectListedIds { listedGmailIds.formUnion(listedIds) }

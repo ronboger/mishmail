@@ -179,6 +179,7 @@ struct CommandPalette: View {
         case .drafts: return .drafts
         case .sent: return .sent
         case .allMail: return .allMail
+        case .spam: return .spam
         case .trash: return .trash
         }
     }

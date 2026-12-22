@@ -40,7 +40,6 @@ struct ContentView: View {
     // child), and the two bits of body state that depend on focus arrive as
     // `focusFacts`, which only changes when one of those bits flips.
     @State private var focusFacts = ListFocusFacts()
-    @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var keyMonitor: Any?
     /// Toolbar bridge for the split-compose conversation column.
@@ -528,13 +527,13 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderless)
                     } else if store.lastErrorRecovery == .reauthorize {
-                        Button("Reauthorize") {
-                            UserDefaults.standard.set(SettingsView.Pane.accounts.rawValue,
-                                                      forKey: "settingsPane")
+                        Button("Sign in") {
+                            let account = store.presentedError?.accountID
                             store.lastError = nil
-                            openSettings()
+                            store.addAccount(reauthorizing: account)
                         }
                         .buttonStyle(.borderless)
+                        .disabled(store.connectingAccount)
                     }
                     Button {
                         store.lastError = nil
@@ -1764,6 +1763,7 @@ struct Sidebar: View {
                         sidebarItem(.outbox, badge: store.localDrafts.count)
                     }
                     sidebarItem(.reminders, badge: store.unreadCounts["reminders"])
+                    sidebarItem(.spam)
                     sidebarItem(.trash)
                 }
             }

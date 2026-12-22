@@ -740,8 +740,10 @@ extension MailStore {
             return until <= Date()
         case .trash:
             return !t.inTrash
-        case .allMail:
-            return false
+        case .spam:
+            return !t.inSpam
+        case .allMail, .labels, .saved:
+            return t.inSpam
         default:
             return false
         }
@@ -861,6 +863,7 @@ extension MailStore {
                                  remote: ThreadUndo.remote(.notSpam)) {
             ThreadUndo.apply(.notSpam, &$0)
         }
+        noticeIfStillBlocked([thread])
         offerUndo("Marked as not spam") { [weak self] in
             guard let self else { return }
             self.pinReadStateKeep([thread.id])
@@ -872,6 +875,13 @@ extension MailStore {
             }
             self.restoreSelectionFocus(priorFocus)
         }
+    }
+
+    /// The block list moves this mail back to Spam after the next sync, so say
+    /// so instead of letting "Not spam" undo itself.
+    private func noticeIfStillBlocked(_ targets: [MailThread]) {
+        guard let email = targets.map(\.fromEmail).first(where: isBlocked) else { return }
+        showNotice("\(email) is blocked, so this mail returns to Spam. Unblock in Settings.")
     }
 
     /// Bulk spam: if any checked row is not spam, mark all spam; else not-spam
@@ -887,6 +897,7 @@ extension MailStore {
             ThreadUndo.apply(action, &$0)
         })
         clearCheckedThreads()
+        if !markAsSpam { noticeIfStillBlocked(targets) }
         let n = targets.count
         let ids = targets.map(\.id)
         let undoLabel = markAsSpam

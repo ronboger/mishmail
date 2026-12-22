@@ -415,7 +415,7 @@ extension MailStore {
         for thread in newThreads.prefix(3) {
             Notifier.notify(title: thread.fromDisplay,
                             body: thread.subject.isEmpty ? thread.snippet : thread.subject,
-                            id: "mail.\(thread.id)")
+                            id: "mail.\(thread.id)", thread: thread)
         }
         if newThreads.count > 3 {
             Notifier.notify(title: "MishMail", body: "\(newThreads.count) new messages", id: "mail.batch")

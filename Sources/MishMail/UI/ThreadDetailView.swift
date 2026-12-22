@@ -1749,7 +1749,8 @@ struct MessageCard: View {
             vipEmails: store.vipEmails,
             messageOptIn: loadRemoteImages,
             threadOptIn: loadImagesForThread,
-            senderAuthenticated: message.senderAuth)
+            senderAuthenticated: message.senderAuth,
+            inSpam: message.labelIds.split(separator: " ").contains("SPAM"))
     }
 
     var body: some View {

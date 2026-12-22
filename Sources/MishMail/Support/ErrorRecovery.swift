@@ -25,7 +25,7 @@ enum ErrorRecovery {
 
     static func reauthorizationRequired(for accountID: String) -> PresentedError {
         PresentedError(
-            message: "\(accountID): needs to be reauthorized (Settings → Accounts).",
+            message: "\(accountID): is signed out. Sign in again to get new mail.",
             recovery: .reauthorize, accountID: accountID)
     }
 }

@@ -5,7 +5,7 @@ import Foundation
 /// unit tests can build; the app maps a case to its `MailboxView`.
 enum BuiltinMailbox: String, CaseIterable {
     case inbox, promotions, social, starred, snoozed, reminders
-    case drafts, sent, allMail, trash
+    case drafts, sent, allMail, spam, trash
 
     var title: String {
         switch self {
@@ -18,6 +18,7 @@ enum BuiltinMailbox: String, CaseIterable {
         case .drafts: return "Drafts"
         case .sent: return "Sent"
         case .allMail: return "All Mail"
+        case .spam: return "Spam"
         case .trash: return "Trash"
         }
     }

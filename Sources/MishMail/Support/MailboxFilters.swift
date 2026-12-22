@@ -13,6 +13,7 @@ enum MailboxView: Hashable {
     case outbox         // drafts saved offline, waiting to upload (not Gmail threads)
     case sent
     case allMail
+    case spam
     case trash
     case account(String)          // one account's inbox
     case label(account: String, labelId: String, name: String)
@@ -32,6 +33,7 @@ enum MailboxView: Hashable {
         case .outbox: return "Outbox"
         case .sent: return "Sent"
         case .allMail: return "All Mail"
+        case .spam: return "Spam"
         case .trash: return "Trash"
         case .account(let a): return a
         case .label(_, _, let name): return name
@@ -54,6 +56,7 @@ enum MailboxView: Hashable {
         case .drafts: return "drafts"
         case .sent: return "sent"
         case .allMail: return "allMail"
+        case .spam: return "spam"
         case .trash: return "trash"
         // Keyed per account: Gmail label IDs (Label_1, Label_2…) are only
         // unique within an account, so two accounts' labels must not share

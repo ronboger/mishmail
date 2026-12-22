@@ -45,7 +45,7 @@ extension MailStore {
             if !replied {
                 Notifier.notify(title: "Follow up: \(thread.fromDisplay)",
                                 body: thread.subject.isEmpty ? thread.snippet : thread.subject,
-                                id: "reminder.\(thread.id)")
+                                id: "reminder.\(thread.id)", thread: thread)
             }
             // Compare-and-clear: the narrow UPDATE is only *safe* because of
             // `AND reminderAt = ?`. Without the predicate, a reminder the user

@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 /// On quit: flush a pending undo-send (so mail isn't lost inside the 10s
 /// window) and shut down database work before process teardown. Background
@@ -8,6 +9,11 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var store: MailStore?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before launch ends, or the click that started the app is lost.
+        UNUserNotificationCenter.current().delegate = NotificationClicks.shared
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Apply a forced Light/Dark theme before the first window draws so a
@@ -204,6 +210,7 @@ struct MishMailApp: App {
                 Button("Sent") { store.goTo(.sent) }
                 Button("Drafts") { store.goTo(.drafts) }
                 Button("All Mail") { store.goTo(.allMail) }
+                Button("Spam") { store.goTo(.spam) }
                 Button("Trash") { store.goTo(.trash) }
                 Button("Snoozed") { store.goTo(.snoozed) }
                 Button("Reminders") { store.goTo(.reminders) }

@@ -9,7 +9,7 @@ struct SettingsView: View {
     @Environment(MailStore.self) var store
 
     enum Pane: String, Identifiable {
-        case notionMail, accounts, googleAPI, filters, snippets, general, appearance, shortcuts, ai, updates
+        case notionMail, accounts, googleAPI, filters, blocked, snippets, general, appearance, shortcuts, ai, updates
 
         var id: String { rawValue }
 
@@ -19,6 +19,7 @@ struct SettingsView: View {
             case .accounts: return "Accounts"
             case .googleAPI: return "Google API"
             case .filters: return "Gmail filters"
+            case .blocked: return "Blocked senders"
             case .snippets: return "Snippets"
             case .general: return "General"
             case .appearance: return "Appearance"
@@ -34,6 +35,7 @@ struct SettingsView: View {
             case .accounts: return "person.2"
             case .googleAPI: return "key"
             case .filters: return "line.3.horizontal.decrease"
+            case .blocked: return "person.crop.circle.badge.xmark"
             case .snippets: return "curlybraces"
             case .general: return "gearshape"
             case .appearance: return "textformat.size"
@@ -57,6 +59,7 @@ struct SettingsView: View {
                     row(.accounts)
                     row(.googleAPI)
                     row(.filters)
+                    row(.blocked)
                     row(.snippets)
                 }
                 Section("App") {
@@ -99,6 +102,7 @@ struct SettingsView: View {
         case .accounts: AccountsSettings()
         case .googleAPI: GoogleAPISettings()
         case .filters: GmailFiltersSettings()
+        case .blocked: BlockedSendersSettings()
         case .snippets: SnippetsSettings()
         case .general: GeneralSettings()
         case .appearance: AppearanceSettings()
@@ -374,6 +378,60 @@ struct AccountsSettings: View {
             } message: { _ in
                 Text("This removes cached mail and the saved sign-in from this Mac. Unsent scheduled mail, offline drafts, and edits not yet synced for this account are deleted. Gmail mail on the server is not deleted.")
             }
+        }
+    }
+}
+
+// MARK: - Blocked senders
+
+struct BlockedSendersSettings: View {
+    @Environment(MailStore.self) var store
+    @State private var newAddress = ""
+
+    private var canAdd: Bool {
+        let address = newAddress.trimmingCharacters(in: .whitespaces)
+        return address.contains("@") && !address.contains(" ")
+            && !store.isBlocked(address)
+            && !store.ownEmailAddresses.contains(address.lowercased())
+    }
+
+    private func add() {
+        guard canAdd else { return }
+        store.blockSender(newAddress)
+        newAddress = ""
+    }
+
+    var body: some View {
+        PaneScaffold(title: "Blocked senders",
+                     subtitle: "Mail from these addresses goes to Spam. The list is only on this Mac.") {
+            Form {
+                Section {
+                    HStack {
+                        TextField("Block an address", text: $newAddress,
+                                  prompt: Text("name@example.com"))
+                            .onSubmit(add)
+                        Button("Block", action: add).disabled(!canAdd)
+                    }
+                }
+                Section {
+                    if store.blockedEmails.isEmpty {
+                        Text("No blocked senders. You can also block a sender from the menu of a conversation.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.blockedEmails.sorted(), id: \.self) { email in
+                        HStack {
+                            Text(email).textSelection(.enabled)
+                            Spacer()
+                            Button("Unblock") { store.unblockSender(email) }
+                                .accessibilityLabel("Unblock \(email)")
+                        }
+                    }
+                } footer: {
+                    Text("Unblock changes only new mail. To move old mail back, open Spam and choose Not Spam.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
         }
     }
 }

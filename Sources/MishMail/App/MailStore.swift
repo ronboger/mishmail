@@ -3231,7 +3231,7 @@ struct ComposeRequest: Identifiable {
         case .labels:
             // Any user label via junction (Label_*); system labels never match.
             q = q.filter(sql: """
-                inTrash = 0 AND EXISTS (
+                inTrash = 0 AND inSpam = 0 AND EXISTS (
                     SELECT 1 FROM thread_label WHERE thread_label.threadId = thread.id)
                 """)
         case .reminders:
@@ -3247,7 +3247,9 @@ struct ComposeRequest: Identifiable {
         case .sent:
             q = q.filter(Column("inSent") == true && Column("inTrash") == false)
         case .allMail:
-            q = q.filter(Column("inTrash") == false)
+            q = q.filter(Column("inTrash") == false && Column("inSpam") == false)
+        case .spam:
+            q = q.filter(Column("inSpam") == true && Column("inTrash") == false)
         case .trash:
             q = q.filter(Column("inTrash") == true)
         case .account(let a):
@@ -3257,7 +3259,7 @@ struct ComposeRequest: Identifiable {
             q = filterThreads(q, matchingLabelIds: [labelId], starKeepIds: starKeepIds)
         case .saved(let id, _):
             guard let v = savedViews.first(where: { $0.id == id }) else { break }
-            q = q.filter(Column("inTrash") == false)
+            q = q.filter(Column("inTrash") == false && Column("inSpam") == false)
             // Lossless path: a "Save as view" snapshot carries the full chip
             // set as JSON. Apply the base (inbox unless archived) + account
             // scope, then layer every chip dimension via the shared helper.
@@ -3362,9 +3364,10 @@ struct ComposeRequest: Identifiable {
         }
         switch view {
         case .inbox:
-            return widened(MailThread.filter(Column("inTrash") == false))
+            return widened(MailThread.filter(Column("inTrash") == false && Column("inSpam") == false))
         case .account(let a):
-            return widened(MailThread.filter(Column("accountId") == a && Column("inTrash") == false))
+            return widened(MailThread.filter(
+                Column("accountId") == a && Column("inTrash") == false && Column("inSpam") == false))
         default:
             return q
         }

@@ -52,9 +52,13 @@ enum RemoteImagePolicy: String, CaseIterable, Identifiable {
         vipEmails: Set<String>,
         messageOptIn: Bool,
         threadOptIn: Bool,
-        senderAuthenticated: Bool? = nil
+        senderAuthenticated: Bool? = nil,
+        inSpam: Bool = false
     ) -> Bool {
         if messageOptIn || threadOptIn { return true }
+        // Never by policy for spam, as in Gmail: a load tells the spammer
+        // that the address is read.
+        if inSpam { return false }
         switch policy {
         case .ask: return false
         case .always: return true

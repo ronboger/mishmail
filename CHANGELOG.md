@@ -6,6 +6,19 @@ minor versions may still change behavior.
 
 ## [Unreleased]
 
+- **A signed-out account stays visible.** A bar above the list names each
+  account that needs sign-in, with a "Sign in" button, until you sign in.
+- **A click on a notification opens its conversation**, also when the window is
+  closed or the app is not running.
+- **The unified list shows the account of each row.** The name is your account
+  label, or a short form of the address.
+- **Spam mailbox and blocked senders.** Spam is in the sidebar, the Go menu, and
+  Cmd-K. Settings has a list of blocked senders. The row menu has "Mark as Spam"
+  and "Not Spam". The first sync downloads up to 500 spam messages for each
+  account.
+- Spam no longer shows in All Mail, Labels, saved views, or search suggestions,
+  and its remote images never load without a click.
+
 ## [0.7.2] - 2026-12-22
 
 - **Opening another message no longer throws the thread down the page.** The

@@ -51,7 +51,7 @@ enum ThreadTypeahead {
                 LIMIT ?
             ) AS hits
             JOIN thread ON thread.id = hits.tid
-            WHERE thread.inTrash = 0
+            WHERE thread.inTrash = 0 AND thread.inSpam = 0
             ORDER BY thread.lastDate DESC
             LIMIT ?
             """, arguments: [pattern, cap, limit])

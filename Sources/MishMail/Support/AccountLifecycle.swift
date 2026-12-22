@@ -105,6 +105,7 @@ enum AccountLifecycle {
         ["backfill.window.\(accountId)",
          "backfill.starred.\(accountId)",
          SyncEngine.starredBackfillKey(accountId: accountId),
+         SyncEngine.spamBackfillKey(accountId: accountId),
          SyncEngine.attachmentRepairDefaultsKey(accountId: accountId)]
     }
 

@@ -111,6 +111,8 @@ struct ThreadListView: View {
 
     private var emptyViewTitle: (String, String, String) {
         switch store.selectedView {
+        case .spam:
+            return ("No spam", "exclamationmark.octagon", "Gmail deletes spam after 30 days.")
         case .trash:
             return ("Trash is empty", "trash", "Deleted conversations will appear here.")
         case .sent:
@@ -142,6 +144,7 @@ struct ThreadListView: View {
     private struct RowDisplaySource {
         var threads: [String: MailThread] = [:]
         var labelsByAccount: [String: [LabelRow]] = [:]
+        var accountTags: [String: String] = [:]
         /// The VoiceOver label words the date relative to today.
         var day: DateComponents?
     }
@@ -182,8 +185,10 @@ struct ThreadListView: View {
         // Hidden-category set feeds Priority hoist suppression — recompute
         // even when threads identity is unchanged (star pin-through).
         var effectiveCategoryHide: Set<String>
-        // labelSections orders its sections by the accounts list.
+        // labelSections orders its sections by the accounts list, and the
+        // account tags on the rows come from it.
         var accounts: [Account]
+        var activeAccountId: String?
     }
 
     private var layoutInputs: LayoutInputs {
@@ -201,7 +206,22 @@ struct ThreadListView: View {
             labelsByAccount: store.labelsByAccount,
             suppressedDraftThreadIds: store.suppressedDraftThreadIds,
             effectiveCategoryHide: store.effectiveCategoryHide,
-            accounts: store.accounts)
+            accounts: store.accounts,
+            activeAccountId: store.activeAccountId)
+    }
+
+    /// Account id → tag for the rows. Empty unless the list can mix accounts.
+    private var accountTags: [String: String] {
+        guard store.activeAccountId == nil else { return [:] }
+        switch store.selectedView {
+        case .account, .label: return [:]
+        case .saved(let id, _):
+            if store.savedViews.first(where: { $0.id == id })?.accountId != nil { return [:] }
+        default: break
+        }
+        return AccountTags.titles(for: store.accounts.map {
+            .init(id: $0.id, displayName: $0.displayName, senderName: $0.senderName)
+        })
     }
 
     /// Rebuild Priority + group sections and keyboard `displayOrder`.
@@ -216,11 +236,13 @@ struct ThreadListView: View {
             display.reserveCapacity(visibleThreads.count)
             var source = RowDisplaySource(
                 labelsByAccount: store.labelsByAccount,
+                accountTags: accountTags,
                 day: Calendar.current.dateComponents(
                     [.year, .month, .day, .timeZone], from: Date()))
             source.threads.reserveCapacity(visibleThreads.count)
             let reusable = source.day == rowDisplaySource.day
                 && source.labelsByAccount == rowDisplaySource.labelsByAccount
+                && source.accountTags == rowDisplaySource.accountTags
             for thread in visibleThreads {
                 source.threads[thread.id] = thread
                 if reusable, let built = rowDisplay[thread.id],
@@ -231,7 +253,9 @@ struct ThreadListView: View {
                 let rowChips = thread.labels
                     .compactMap { store.labelChip($0, account: thread.accountId) }
                     .sorted { $0.name < $1.name }
-                display[thread.id] = ThreadRowDisplay(thread: thread, labels: rowChips)
+                display[thread.id] = ThreadRowDisplay(
+                    thread: thread, labels: rowChips,
+                    accountTag: source.accountTags[thread.accountId])
             }
             rowDisplay = display
             rowDisplaySource = source
@@ -363,6 +387,7 @@ struct ThreadListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            SignInWarningBar()
             // Notion Mail-style: while a search is committed, a banner above
             // the filter bar makes it unmistakable that the list is filtered.
             if !store.committedSearch.isEmpty {
@@ -689,6 +714,36 @@ private struct ThreadListSections: View, Equatable {
     }
 }
 
+/// One line per account that needs sign-in. It stays until the account is
+/// signed in again: background sync skips these accounts, so without it their
+/// new mail would stop with no visible reason.
+struct SignInWarningBar: View {
+    @Environment(MailStore.self) private var store
+
+    var body: some View {
+        ForEach(store.accounts.filter { store.accountsNeedingReauth.contains($0.id) }) { account in
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11)).foregroundStyle(.orange)
+                Text("\(account.id) is signed out. New mail does not arrive.")
+                    .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                    .help("Google no longer accepts the saved sign-in for \(account.id).")
+                Spacer(minLength: 8)
+                Button(store.connectingAccount ? "Signing in…" : "Sign in") {
+                    store.addAccount(reauthorizing: account.id)
+                }
+                .controlSize(.small)
+                .disabled(store.connectingAccount)
+                .accessibilityLabel("Sign in to \(account.id)")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Color.orange.opacity(0.12))
+            .accessibilityIdentifier("signInWarning.\(account.id)")
+            Divider()
+        }
+    }
+}
+
 /// One list row with everything attached to it: background, swipe actions,
 /// context menu. A view of its own, not inline in the `ForEach`, so a layout
 /// pass over a long list only makes this small value per loaded thread.
@@ -806,6 +861,9 @@ private struct ThreadRowMenu: View {
         Divider()
         Button("Copy Gmail Link") { store.copyThreadLink(thread) }
         Divider()
+        Button(thread.inSpam ? "Not Spam" : "Mark as Spam") {
+            if thread.inSpam { store.markNotSpam(thread) } else { store.markSpam(thread) }
+        }
         Button("Trash", role: .destructive) { store.trash(thread) }
     }
 }
@@ -1385,7 +1443,7 @@ struct FilterBar: View {
         case .sent: source = .sent
         case .label(let account, let labelId, let name):
             source = .label(account: account, labelId: labelId, name: name)
-        case .snoozed, .labels, .reminders, .drafts, .scheduled, .outbox, .trash, .saved:
+        case .snoozed, .labels, .reminders, .drafts, .scheduled, .outbox, .trash, .spam, .saved:
             source = .unsupported
         }
         return SavedViewBase.fields(
@@ -1767,8 +1825,11 @@ struct ThreadRowDisplay: Equatable {
     let snippet: String
     let accessibilityLabel: String
     let labels: [ThreadRowLabelChip]
+    /// Which account the row belongs to; nil when the list shows only one.
+    let accountTag: String?
 
-    init(thread: MailThread, labels: [ThreadRowLabelChip]) {
+    init(thread: MailThread, labels: [ThreadRowLabelChip], accountTag: String? = nil) {
+        self.accountTag = accountTag
         subject = thread.subject.isEmpty ? "(no subject)" : thread.subject.decodingHTMLEntities()
         snippet = thread.snippet.decodingHTMLEntities()
         self.labels = labels
@@ -1782,6 +1843,7 @@ struct ThreadRowDisplay: Equatable {
         // Captures "today" at layout time; the list recomputes on
         // NSCalendarDayChanged, same as its date sections.
         parts.append(thread.lastDate.formatted(thread.lastDate.threadListFormat))
+        if let accountTag { parts.append("Account \(accountTag)") }
         accessibilityLabel = parts.joined(separator: ", ")
     }
 }
@@ -1910,6 +1972,7 @@ struct ThreadRow: View, Equatable {
             // hover so the row never changes size.
             ZStack(alignment: .trailing) {
                 HStack(spacing: 5) {
+                    if let tag = model.display.accountTag { accountTag(tag) }
                     // User labels as colored pills right before the date,
                     // Notion Mail-style.
                     ForEach(model.userLabels.prefix(2), id: \.name) { chip in
@@ -2016,6 +2079,23 @@ struct ThreadRow: View, Equatable {
             .foregroundStyle(fg)
             .padding(.horizontal, 8).padding(.vertical, 2.5)
             .background(tint.opacity(chrome.fillOpacity), in: Capsule())
+    }
+
+    /// Dot in the account's avatar color plus its short name. Plain text, not
+    /// a pill, so it does not read as a Gmail label.
+    private func accountTag(_ tag: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(Color.stable(for: thread.accountId))
+                .frame(width: 6, height: 6)
+            Text(tag)
+                .font(.system(size: 11 * fontScale))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: 110 * fontScale, alignment: .trailing)
+        .help(thread.accountId)
     }
 
     private func hoverButton(_ icon: String, filled: Bool = false, action: @escaping () -> Void) -> some View {

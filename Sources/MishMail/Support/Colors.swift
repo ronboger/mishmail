@@ -101,6 +101,7 @@ extension MailboxView {
         case .outbox: return "tray.and.arrow.up"
         case .sent: return "paperplane"
         case .allMail: return "archivebox"
+        case .spam: return "exclamationmark.octagon"
         case .trash: return "trash"
         case .account: return "person.crop.circle"
         case .label: return "tag.fill"

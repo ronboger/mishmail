@@ -7,7 +7,7 @@ final class ErrorRecoveryTests: XCTestCase {
         XCTAssertEqual(error.recovery, .reauthorize)
         XCTAssertEqual(
             error.message,
-            "person@example.org: needs to be reauthorized (Settings → Accounts).")
+            "person@example.org: is signed out. Sign in again to get new mail.")
     }
 
     func testRetryPresentationDoesNotInferRecoveryFromMessageWording() {

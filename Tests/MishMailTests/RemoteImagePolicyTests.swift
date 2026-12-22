@@ -103,4 +103,16 @@ final class RemoteImagePolicyTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: RemoteImagePolicy.defaultsKey))
         XCTAssertEqual(RemoteImagePolicy.stored(defaults), .ask)
     }
+
+    func testSpamNeverLoadsByPolicyOnlyByClick() {
+        for policy in RemoteImagePolicy.allCases {
+            XCTAssertFalse(RemoteImagePolicy.allows(
+                policy: policy, senderEmail: "v@x.com", vipEmails: ["v@x.com"],
+                messageOptIn: false, threadOptIn: false,
+                senderAuthenticated: true, inSpam: true))
+        }
+        XCTAssertTrue(RemoteImagePolicy.allows(
+            policy: .ask, senderEmail: "v@x.com", vipEmails: [],
+            messageOptIn: true, threadOptIn: false, inSpam: true))
+    }
 }
