@@ -135,6 +135,16 @@ struct ThreadListView: View {
     /// decoding, hex color parsing, date formatting for VoiceOver — redid
     /// that work on every row body pass.
     @State private var rowDisplay: [String: ThreadRowDisplay] = [:]
+    /// What `rowDisplay` was built from, so a pass that changes one thread
+    /// reuses the strings of the others.
+    @State private var rowDisplaySource = RowDisplaySource()
+
+    private struct RowDisplaySource {
+        var threads: [String: MailThread] = [:]
+        var labelsByAccount: [String: [LabelRow]] = [:]
+        /// The VoiceOver label words the date relative to today.
+        var day: DateComponents?
+    }
     /// Bumped by every layout pass. `ThreadListSections` compares this
     /// instead of the (non-Equatable) grouped tuples to decide whether its
     /// body must re-run.
@@ -204,13 +214,27 @@ struct ThreadListView: View {
                 : store.threads
             var display: [String: ThreadRowDisplay] = [:]
             display.reserveCapacity(visibleThreads.count)
+            var source = RowDisplaySource(
+                labelsByAccount: store.labelsByAccount,
+                day: Calendar.current.dateComponents(
+                    [.year, .month, .day, .timeZone], from: Date()))
+            source.threads.reserveCapacity(visibleThreads.count)
+            let reusable = source.day == rowDisplaySource.day
+                && source.labelsByAccount == rowDisplaySource.labelsByAccount
             for thread in visibleThreads {
+                source.threads[thread.id] = thread
+                if reusable, let built = rowDisplay[thread.id],
+                   rowDisplaySource.threads[thread.id] == thread {
+                    display[thread.id] = built
+                    continue
+                }
                 let rowChips = thread.labels
                     .compactMap { store.labelChip($0, account: thread.accountId) }
                     .sorted { $0.name < $1.name }
                 display[thread.id] = ThreadRowDisplay(thread: thread, labels: rowChips)
             }
             rowDisplay = display
+            rowDisplaySource = source
             let mode = PrioritySplit.Mode(rawValue: priorityModeRaw) ?? .starred
             let (priority, rest) = PrioritySplit.partition(
                 visibleThreads,
@@ -535,11 +559,10 @@ private struct AllStarredLink: View {
 /// Section headers, rows, and the load-older footer. Equatable (by
 /// conformance only — see `ThreadSelectionList`) on the
 /// layout generation (plus the collapsed set its headers draw), so a focus
-/// move — which re-runs `ThreadSelectionList` — never rebuilds row models,
-/// swipe actions, or context menus. Store properties read here (checks, AI
-/// categories, paging flags, VIPs for the menu) are tracked by Observation
-/// on this view directly, so they still invalidate it without going
-/// through `==`.
+/// move — which re-runs `ThreadSelectionList` — never re-runs this body.
+/// Store properties read here (paging flags, the open mailbox) are tracked by
+/// Observation on this view directly, so they still invalidate it without
+/// going through `==`.
 private struct ThreadListSections: View, Equatable {
     @Environment(MailStore.self) private var store
     @AppStorage("fontScale") private var fontScale = 1.0
@@ -564,50 +587,16 @@ private struct ThreadListSections: View, Equatable {
     }
 
     var body: some View {
-        let multiSelectActive = !store.checkedThreadIds.isEmpty
         ForEach(grouped, id: \.0) { title, threads in
             Section {
                 if !isCollapsed(title) {
                 ForEach(threads) { thread in
-                    let checked = store.checkedThreadIds.contains(thread.id)
-                    FocusedThreadRow(
-                        model: ThreadRowModel(
-                            thread: thread,
-                            isFocused: false,
-                            isChecked: checked,
-                            multiSelectActive: multiSelectActive,
-                            category: store.aiCategories[thread.id],
-                            display: rowDisplay[thread.id]
-                                ?? ThreadRowDisplay(thread: thread, labels: [])),
-                        onToggleCheck: { shift in
-                            store.toggleChecked(thread.id, extendRange: shift)
-                        },
-                        onOpenIfFocused: { store.requestOpenSelected() },
-                        onStar: { store.toggleStar(thread) },
-                        onArchive: { store.archive(thread) },
-                        onSnooze: { store.mailboxOverlay = .snoozeThread(thread) },
-                        onTrash: { store.trash(thread) }
-                    )
+                    ThreadListRow(
+                        thread: thread,
+                        display: rowDisplay[thread.id]
+                            ?? ThreadRowDisplay(thread: thread, labels: []))
                         .tag(thread.id)
                         .id(thread.id)
-                        .accessibilityIdentifier("threadRow.\(thread.id)")
-                        // Notion Mail-style: READ rows recede on a
-                        // grey wash (adapts to dark mode); unread rows
-                        // sit on the plain background and pop.
-                        .listRowBackground(
-                            checked
-                                ? Color.notionAccent.opacity(0.10)
-                                : (thread.isUnread
-                                    ? Color.clear : Color.primary.opacity(0.05)))
-                        .swipeActions(edge: .trailing) {
-                            Button { store.archive(thread) } label: {
-                                Label("Archive", systemImage: "archivebox")
-                            }.tint(.green)
-                            Button(role: .destructive) { store.trash(thread) } label: {
-                                Label("Trash", systemImage: "trash")
-                            }
-                        }
-                        .contextMenu { threadMenu(thread) }
                 }
                 }
             } header: {
@@ -694,9 +683,72 @@ private struct ThreadListSections: View, Equatable {
         }
         .buttonStyle(.plain)
     }
+}
 
-    @ViewBuilder
-    private func threadMenu(_ thread: MailThread) -> some View {
+/// One list row with everything attached to it: background, swipe actions,
+/// context menu. A view of its own, not inline in the `ForEach`, so a layout
+/// pass over a long list only makes this small value per loaded thread.
+/// SwiftUI compares it and skips the body when the thread and its display
+/// strings are unchanged. Inline, one star or archive rebuilt the swipe
+/// actions and the menu of every loaded row (~300 ms at 1,100 rows).
+///
+/// `.tag` and `.id` stay at the `ForEach`, where `List(selection:)` finds
+/// them (see `ThreadSelectionList`). Store reads in the body are tracked per
+/// row by Observation, so they do not need to be in `==`.
+private struct ThreadListRow: View, Equatable {
+    @Environment(MailStore.self) private var store
+    let thread: MailThread
+    let display: ThreadRowDisplay
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.thread == rhs.thread && lhs.display == rhs.display
+    }
+
+    var body: some View {
+        let checked = store.checkedThreadIds.contains(thread.id)
+        FocusedThreadRow(
+            model: ThreadRowModel(
+                thread: thread,
+                isFocused: false,
+                isChecked: checked,
+                multiSelectActive: !store.checkedThreadIds.isEmpty,
+                category: store.aiCategories[thread.id],
+                display: display),
+            onToggleCheck: { shift in
+                store.toggleChecked(thread.id, extendRange: shift)
+            },
+            onOpenIfFocused: { store.requestOpenSelected() },
+            onStar: { store.toggleStar(thread) },
+            onArchive: { store.archive(thread) },
+            onSnooze: { store.mailboxOverlay = .snoozeThread(thread) },
+            onTrash: { store.trash(thread) }
+        )
+        .accessibilityIdentifier("threadRow.\(thread.id)")
+        // Notion Mail-style: READ rows recede on a grey wash (adapts to dark
+        // mode); unread rows sit on the plain background and pop.
+        .listRowBackground(
+            checked
+                ? Color.notionAccent.opacity(0.10)
+                : (thread.isUnread ? Color.clear : Color.primary.opacity(0.05)))
+        .swipeActions(edge: .trailing) {
+            Button { store.archive(thread) } label: {
+                Label("Archive", systemImage: "archivebox")
+            }.tint(.green)
+            Button(role: .destructive) { store.trash(thread) } label: {
+                Label("Trash", systemImage: "trash")
+            }
+        }
+        .contextMenu { ThreadRowMenu(thread: thread) }
+    }
+}
+
+/// Right-click menu for one row. A separate view so its items are built when
+/// the menu opens, not whenever the row updates.
+private struct ThreadRowMenu: View {
+    @Environment(MailStore.self) private var store
+    let thread: MailThread
+
+    var body: some View {
         // `inDrafts` (live DRAFT only) — not labels.contains("DRAFT"), which
         // is the historical union and stays true after discarded DRAFT+TRASH
         // (Fund Expense / Anna). Edit/Delete would no-op on those threads.
@@ -732,9 +784,8 @@ private struct ThreadListSections: View, Equatable {
                 Button("Clear reminder") { store.setReminder(thread, after: nil) }
             }
         }
-        // `fromEmail` is the denormalized newest-sender address; the menu
-        // builder runs for every visible row on each body pass, so it must
-        // not query the database per row.
+        // `fromEmail` is the denormalized newest-sender address, so building
+        // the menu never queries the database.
         if thread.fromEmail.contains("@"),
            let vipAction = ParticipantMenuVIP.action(
                email: thread.fromEmail,

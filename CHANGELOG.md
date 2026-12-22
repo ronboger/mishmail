@@ -25,6 +25,9 @@ minor versions may still change behavior.
   list, for example when you archive it on another device.
 - A message body no longer stays hidden for two seconds when its height
   matches an older measurement.
+- **Long lists respond faster.** Star, archive, load older mail, and a mailbox
+  switch no longer rebuild every loaded row with its menu and swipe actions.
+  In a demo inbox with 1,100 rows the pause is about half as long.
 
 ## [0.7.1] - 2026-12-08
 
