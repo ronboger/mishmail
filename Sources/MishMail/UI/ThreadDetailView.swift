@@ -63,6 +63,8 @@ struct ThreadDetailView: View {
     var splitMode: Bool = false
     let onBack: () -> Void
     let onReply: (Message) -> Void
+    /// The conversation is drawn in its final place. Fires once per mount.
+    let onPlaced: () -> Void
     /// Owned by the host: the toolbar is declared outside `.id(thread.id)`.
     let toolbarModel: ThreadToolbarModel
 
@@ -96,6 +98,9 @@ struct ThreadDetailView: View {
     /// around a guess and then moved.
     @State private var placingMessageId: String?
     private static let placingTimeout: UInt64 = 300_000_000
+    /// The opening scroll ran. It needs laid-out cards, so it comes one frame
+    /// after the first one.
+    @State private var openingScrollDone = false
     @State private var aiSummary: String?
     /// Identifies the running summary so a late stream cannot write into
     /// the next thread after the user moves on.
@@ -174,7 +179,9 @@ struct ThreadDetailView: View {
          initialPayload: ThreadDetailPayload? = nil,
          toolbarModel: ThreadToolbarModel,
          onBack: @escaping () -> Void,
-         onReply: @escaping (Message) -> Void) {
+         onReply: @escaping (Message) -> Void,
+         onPlaced: @escaping () -> Void = {}) {
+        self.onPlaced = onPlaced
         self.toolbarModel = toolbarModel
         self.thread = thread
         self.compactMode = compactMode
@@ -213,7 +220,19 @@ struct ThreadDetailView: View {
         GeometryReader { viewport in
             conversation(viewportHeight: viewport.size.height)
         }
+        .onChange(of: isPlaced, initial: true) { _, placed in
+            if placed { onPlaced() }
+        }
     }
+
+    /// The next conversation is up before this one goes, and its own
+    /// pre-renders must survive.
+    private func cancelOwnPrerenders() {
+        guard store.openedThreadId == nil || store.openedThreadId == thread.id else { return }
+        HTMLBodyNeighborPrerender.cancel()
+    }
+
+    private var isPlaced: Bool { openingScrollDone && placingMessageId == nil }
 
     private func conversation(viewportHeight: CGFloat) -> some View {
         ScrollViewReader { proxy in
@@ -471,7 +490,7 @@ struct ThreadDetailView: View {
                 refreshTask = nil
                 openingTask?.cancel()
                 neighborPrerenderArmed = false
-                HTMLBodyNeighborPrerender.cancel()
+                cancelOwnPrerenders()
             }
             .alert(
                 unsubscribeTarget.map {
@@ -544,8 +563,12 @@ struct ThreadDetailView: View {
     private func applyScrollAnchor(_ id: String?, proxy: ScrollViewProxy, write: UUID? = nil) {
         scrollAnchor.id = id
         scrollHold.release()
-        guard let id else { return }
+        guard let id else {
+            openingScrollDone = true
+            return
+        }
         DispatchQueue.main.async {
+            openingScrollDone = true
             if let write, scrollWrite != write { return }
             var t = Transaction()
             t.animation = nil
@@ -2785,11 +2808,17 @@ struct HTMLBodyView: NSViewRepresentable {
             HTMLBodyPreparation.noteBody(width: newSize.width, in: window)
             didResize?()
         }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            didResize?()
+        }
     }
 
     func makeNSView(context: Context) -> NSView {
         let container = BodyContainer(frame: .zero)
         container.didResize = { [weak coordinator = context.coordinator] in
+            coordinator?.adoptPreparedView()
             coordinator?.revealWhenSized()
         }
         container.wantsLayer = true
@@ -2882,6 +2911,8 @@ struct HTMLBodyView: NSViewRepresentable {
         var onSettled: (() -> Void)?
         weak var container: NSView?
         private(set) var current: PassthroughWebView?
+        /// `current` is still parked in the reading window.
+        private var waitsForContainer = false
         private var incoming: PassthroughWebView?
         private var loadToken = UUID()
         private var heightStability = HTMLHeightStability()
@@ -2905,14 +2936,30 @@ struct HTMLBodyView: NSViewRepresentable {
             webView.navigationDelegate = self
             webView.installHeightHandler(self)
             webView.setValue(false, forKey: "drawsBackground")
-            webView.frame = container.bounds
-            webView.autoresizingMask = [.width, .height]
+            // A painted view that leaves its window, or changes size, is blank
+            // for a frame. Leave it where it waits until this container is in
+            // the window at its final size.
+            waitsForContainer = webView.window != nil
+            if !waitsForContainer {
+                webView.frame = container.bounds
+                webView.autoresizingMask = [.width, .height]
+            }
             // A prerender can have a different width too. Reveal only when
             // SwiftUI has applied this document's actual measured height.
             webView.alphaValue = 0
-            container.addSubview(webView)
+            if !waitsForContainer { container.addSubview(webView) }
             current = webView
             pendingReveal = true
+        }
+
+        func adoptPreparedView() {
+            guard waitsForContainer, let current, let container,
+                  container.window != nil,
+                  container.bounds.width > 0, container.bounds.height > 1 else { return }
+            waitsForContainer = false
+            container.addSubview(current)
+            current.frame = container.bounds
+            current.autoresizingMask = [.width, .height]
         }
 
         /// Keep outgoing content visible until `next` is painted (or already is).
@@ -3106,6 +3153,7 @@ struct HTMLBodyView: NSViewRepresentable {
             finishRender(reason: "detached")
             heightStability.reset()
             pendingReveal = false
+            waitsForContainer = false
 
             if let incoming, incoming !== current {
                 recycle(incoming)
@@ -3199,7 +3247,7 @@ struct HTMLBodyView: NSViewRepresentable {
         }
 
         func revealWhenSized() {
-            guard pendingReveal, let container else { return }
+            guard pendingReveal, !waitsForContainer, let container else { return }
             if prerenderHit, measuredSize == nil, let key = loadedKey,
                let cached = HTMLBodyHeightCacheStore.height(for: key, width: container.bounds.width),
                abs(container.bounds.height - cached) <= 1 {

@@ -835,10 +835,12 @@ struct ContentView: View {
         // Equatable host: ContentView re-renders for many reasons (compose,
         // toasts, layout) but must not rebuild ThreadDetailView until
         // openedThreadId actually changes.
-        PreparedDetailPane(opened: store.openedThread) { thread in
+        PreparedDetailPane(opened: store.openedThread) { thread, cover, coverHidden, onPlaced in
         DetailPaneHost(
             openedThreadId: thread?.id ?? store.openedThreadId,
             thread: thread,
+            cover: cover,
+            coverHidden: coverHidden,
             compact: compact,
             focusMode: store.threadFocusMode,
             paneHidden: effectivePaneHidden,
@@ -858,7 +860,8 @@ struct ContentView: View {
             onReply: { msg in
                 store.openCompose(.init(replyTo: msg),
                                   readingPaneHidden: effectivePaneHidden)
-            }
+            },
+            onPlaced: onPlaced
         )
         .equatable()
         }
@@ -910,20 +913,66 @@ private struct ListFocusObserver: View {
 /// Keeps the conversation on screen until the one just opened is loaded and
 /// painted, then changes once. Without it the pane goes blank and fills in
 /// steps on every click.
+///
+/// The new conversation is mounted under the old one, which stays on top as a
+/// cover: cards must be laid out before the pane can scroll to the newest
+/// message, and that would show the top of the conversation first.
 private struct PreparedDetailPane<Pane: View>: View {
     @Environment(MailStore.self) private var store
     let opened: MailThread?
-    @ViewBuilder let pane: (MailThread?) -> Pane
+    @ViewBuilder let pane: (_ thread: MailThread?, _ cover: MailThread?, _ coverHidden: Bool, _ onPlaced: @escaping (String) -> Void) -> Pane
     @State private var shown: MailThread?
     @State private var preparingId: String?
     @State private var preparation: Task<Void, Never>?
+    @State private var cover: MailThread?
+    /// A cover turns invisible first and is taken down later: a web view leaves
+    /// before the view around it does, which would show an empty message.
+    @State private var coverHidden = false
+    @State private var uncovering: Task<Void, Never>?
+    /// The last scroll and the web content reach the screen a few frames later.
+    private let paintNanoseconds: UInt64 = 50_000_000
+    private let coverLimit: UInt64 = 450_000_000
 
     var body: some View {
         // Same conversation: always the live row, never the kept copy.
         let waits = opened != nil && shown != nil && shown?.id != opened?.id
-        pane(waits ? shown : opened)
+        pane(waits ? shown : opened, opened == nil ? nil : cover, coverHidden) { placedId in
+            guard cover != nil, !coverHidden, placedId == shown?.id else { return }
+            uncover(after: paintNanoseconds)
+        }
             .onChange(of: opened, initial: true) { _, new in open(new) }
-            .onDisappear { preparation?.cancel() }
+            .onDisappear {
+                preparation?.cancel()
+                uncovering?.cancel()
+                cover = nil
+            }
+    }
+
+    private func show(_ thread: MailThread) {
+        // A cover still up means the last conversation was never seen.
+        let top = coverHidden ? shown : (cover ?? shown)
+        shown = thread
+        coverHidden = false
+        // Going back to the cover: it is still mounted, in its final place.
+        guard let top, top.id != thread.id, cover?.id != thread.id else {
+            uncovering?.cancel()
+            cover = nil
+            return
+        }
+        cover = top
+        uncover(after: coverLimit)
+    }
+
+    private func uncover(after delay: UInt64) {
+        uncovering?.cancel()
+        uncovering = Task {
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            coverHidden = true
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !Task.isCancelled else { return }
+            cover = nil
+        }
     }
 
     private func open(_ thread: MailThread?) {
@@ -931,12 +980,17 @@ private struct PreparedDetailPane<Pane: View>: View {
         preparation?.cancel()
         preparingId = nil
         guard let thread, let shown, shown.id != thread.id else {
+            // The same conversation, the first one, or none at all.
+            if thread?.id != self.shown?.id {
+                uncovering?.cancel()
+                cover = nil
+            }
             self.shown = thread
             return
         }
         if let payload = store.warmThreadDetail(threadId: thread.id),
            HTMLBodyPreparation.isReady(store.openingBodyRequest(for: payload)) {
-            self.shown = thread
+            show(thread)
             return
         }
         preparingId = thread.id
@@ -948,7 +1002,7 @@ private struct PreparedDetailPane<Pane: View>: View {
             }
             guard !Task.isCancelled else { return }
             preparingId = nil
-            self.shown = store.openedThread ?? thread
+            show(store.openedThread ?? thread)
         }
     }
 }
@@ -958,6 +1012,9 @@ private struct PreparedDetailPane<Pane: View>: View {
 private struct DetailPaneHost: View, Equatable {
     let openedThreadId: String?
     let thread: MailThread?
+    /// Stays drawn over `thread` until that one is in its final place.
+    let cover: MailThread?
+    let coverHidden: Bool
     let compact: Bool
     let focusMode: Bool
     let paneHidden: Bool
@@ -969,6 +1026,7 @@ private struct DetailPaneHost: View, Equatable {
     let initialPayload: ThreadDetailPayload?
     let onBack: () -> Void
     let onReply: (Message) -> Void
+    let onPlaced: (String) -> Void
     @State private var toolbarModel = ThreadToolbarModel()
 
     // Closures are deliberately excluded, so a skipped body keeps the OLD
@@ -979,6 +1037,8 @@ private struct DetailPaneHost: View, Equatable {
     static func == (lhs: DetailPaneHost, rhs: DetailPaneHost) -> Bool {
         lhs.openedThreadId == rhs.openedThreadId
             && lhs.thread == rhs.thread
+            && lhs.cover?.id == rhs.cover?.id
+            && lhs.coverHidden == rhs.coverHidden
             && lhs.compact == rhs.compact
             && lhs.focusMode == rhs.focusMode
             && lhs.paneHidden == rhs.paneHidden
@@ -994,17 +1054,26 @@ private struct DetailPaneHost: View, Equatable {
                 // view, SwiftUI re-creates every NSToolbarItem per open:
                 // measured at over half the main-thread work of opening a
                 // conversation. Both halves are needed; either alone is not.
-                VStack(spacing: 0) {
+                ZStack {
+                    ForEach([thread] + (cover.map { [$0] } ?? [])) { shown in
+                    let isCover = shown.id != thread.id
                     ThreadDetailView(
-                        thread: thread,
+                        thread: shown,
                         compactMode: compact,
                         focusMode: focusMode,
                         inlineDockVisible: inlineReserve > 0,
-                        initialPayload: initialPayload,
+                        initialPayload: isCover ? nil : initialPayload,
                         toolbarModel: toolbarModel,
                         onBack: onBack,
-                        onReply: onReply)
-                        .id(thread.id)
+                        onReply: onReply,
+                        onPlaced: { onPlaced(shown.id) })
+                        .background(Color.notionContent)
+                        .opacity(isCover && coverHidden ? 0 : 1)
+                        .allowsHitTesting(isCover ? false : cover == nil || coverHidden)
+                        .accessibilityHidden(isCover)
+                        .zIndex(isCover ? 1 : 0)
+                        .transition(.identity)
+                    }
                 }
                 .modifier(ThreadDetailToolbar(
                     thread: thread,

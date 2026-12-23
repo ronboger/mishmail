@@ -13,7 +13,8 @@ minor versions may still change behavior.
   new line. Now it shows only when you scroll.
 - **A click in the reading pane changes it once.** The pane went blank and then
   filled in steps, and each step moved the messages. Now the text is drawn out
-  of sight first, for a new conversation and for a message that you open.
+  of sight first, for a new conversation and for a message that you open. The
+  old conversation stays on top until the new one is scrolled into place.
 - **The list no longer jumps by half a row.** Rows off screen counted as less
   high than they are, and the list moved when they were measured again.
 - **A conversation no longer moves while it opens.** It was drawn before the
