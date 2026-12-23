@@ -11,6 +11,11 @@ minor versions may still change behavior.
   the automatic suggestions on again.
 - **The scroll bar stays hidden while you type an email.** It appeared on each
   new line. Now it shows only when you scroll.
+- **A click in the reading pane changes it once.** The pane went blank and then
+  filled in steps, and each step moved the messages. Now the text is drawn out
+  of sight first, for a new conversation and for a message that you open.
+- **The list no longer jumps by half a row.** Rows off screen counted as less
+  high than they are, and the list moved when they were measured again.
 - **A conversation no longer moves while it opens.** It was drawn before the
   height of its newest message was known, and then it moved. Now it appears
   once, in its final place. The list beside it also stays still: it jumped

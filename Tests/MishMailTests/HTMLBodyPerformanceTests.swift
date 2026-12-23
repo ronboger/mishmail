@@ -249,31 +249,4 @@ final class HTMLBodyPerformanceTests: XCTestCase {
         XCTAssertTrue(blocked.poolKey.contains("|r=0|"))
         XCTAssertTrue(allowed.poolKey.contains("|r=1|"))
     }
-
-    func testPrerenderSelectionPrefersAuthoredHead() {
-        let html = """
-        <div>New reply body</div>
-        <div class="gmail_quote">On Mon, someone wrote:<br>history</div>
-        """
-        let candidate = HTMLBodyPrerenderSelection.candidate(
-            messageId: "m1", bodyHTML: html)
-        XCTAssertEqual(candidate?.contentID, "m1:authored")
-        XCTAssertEqual(candidate?.html.contains("New reply body"), true)
-        XCTAssertEqual(candidate?.html.contains("gmail_quote"), false)
-    }
-
-    func testPrerenderSelectionSkipsOversizedBodies() {
-        let huge = String(repeating: "x", count: HTMLBodyRenderPolicy.maximumAutomaticBytes + 1)
-        let wrapped = "<div>\(huge)</div>"
-        XCTAssertNil(HTMLBodyPrerenderSelection.candidate(
-            messageId: "m1", bodyHTML: wrapped))
-    }
-
-    func testPrerenderSelectionUsesFullWhenNoQuote() {
-        let html = "<p>Hello only</p>"
-        let candidate = HTMLBodyPrerenderSelection.candidate(
-            messageId: "m2", bodyHTML: html)
-        XCTAssertEqual(candidate?.contentID, "m2:full")
-        XCTAssertEqual(candidate?.html, html)
-    }
 }

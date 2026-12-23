@@ -185,43 +185,6 @@ enum HTMLBodyPrerenderPolicy {
     static let allowRemoteImages = false
 }
 
-/// Pure decision: which HTML fragment (if any) to pre-render for a neighbor.
-enum HTMLBodyPrerenderSelection {
-    struct Candidate: Equatable {
-        let contentID: String
-        let html: String
-        let byteCount: Int
-    }
-
-    /// Prefer the authored head when present and under the automatic byte
-    /// budget; otherwise the full body. Oversized markup is skipped entirely.
-    static func candidate(messageId: String, bodyHTML: String?) -> Candidate? {
-        guard let html = bodyHTML, !html.isEmpty else { return nil }
-        let fullBytes = html.utf8.count
-
-        if fullBytes <= HTMLBodyRenderPolicy.maximumAutomaticBytes,
-           let head = QuotedReply.authoredHTMLHead(html) {
-            let headBytes = head.utf8.count
-            if !HTMLBodyRenderPolicy.requiresExplicitLoad(
-                byteCount: headBytes, userApproved: false) {
-                return Candidate(
-                    contentID: messageId + ":authored",
-                    html: head,
-                    byteCount: headBytes)
-            }
-        }
-
-        if HTMLBodyRenderPolicy.requiresExplicitLoad(
-            byteCount: fullBytes, userApproved: false) {
-            return nil
-        }
-        return Candidate(
-            contentID: messageId + ":full",
-            html: html,
-            byteCount: fullBytes)
-    }
-}
-
 enum HTMLBodyRenderPolicy {
     /// Large transactional mail and recursively quoted threads can contain
     /// megabytes of markup. Do not feed that to WebKit without an explicit

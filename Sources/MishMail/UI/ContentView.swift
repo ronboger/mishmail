@@ -835,17 +835,18 @@ struct ContentView: View {
         // Equatable host: ContentView re-renders for many reasons (compose,
         // toasts, layout) but must not rebuild ThreadDetailView until
         // openedThreadId actually changes.
+        PreparedDetailPane(opened: store.openedThread) { thread in
         DetailPaneHost(
-            openedThreadId: store.openedThreadId,
-            thread: store.openedThread,
+            openedThreadId: thread?.id ?? store.openedThreadId,
+            thread: thread,
             compact: compact,
             focusMode: store.threadFocusMode,
             paneHidden: effectivePaneHidden,
             inlineReserve: inlineComposeReserveHeight,
             // Read here because DetailPaneHost is deliberately store-free.
             // Non-mutating, so evaluating it in `body` has no side effects.
-            initialPayload: store.openedThreadId.flatMap {
-                store.warmThreadDetail(threadId: $0)
+            initialPayload: thread.flatMap {
+                store.warmThreadDetail(threadId: $0.id)
             },
             onBack: {
                 if store.threadFocusMode {
@@ -860,6 +861,7 @@ struct ContentView: View {
             }
         )
         .equatable()
+        }
     }
 }
 
@@ -902,6 +904,52 @@ private struct ListFocusObserver: View {
             .onChange(of: currentFacts, initial: true) { _, new in
                 if facts != new { facts = new }
             }
+    }
+}
+
+/// Keeps the conversation on screen until the one just opened is loaded and
+/// painted, then changes once. Without it the pane goes blank and fills in
+/// steps on every click.
+private struct PreparedDetailPane<Pane: View>: View {
+    @Environment(MailStore.self) private var store
+    let opened: MailThread?
+    @ViewBuilder let pane: (MailThread?) -> Pane
+    @State private var shown: MailThread?
+    @State private var preparingId: String?
+    @State private var preparation: Task<Void, Never>?
+
+    var body: some View {
+        // Same conversation: always the live row, never the kept copy.
+        let waits = opened != nil && shown != nil && shown?.id != opened?.id
+        pane(waits ? shown : opened)
+            .onChange(of: opened, initial: true) { _, new in open(new) }
+            .onDisappear { preparation?.cancel() }
+    }
+
+    private func open(_ thread: MailThread?) {
+        if let thread, preparingId == thread.id { return }
+        preparation?.cancel()
+        preparingId = nil
+        guard let thread, let shown, shown.id != thread.id else {
+            self.shown = thread
+            return
+        }
+        if let payload = store.warmThreadDetail(threadId: thread.id),
+           HTMLBodyPreparation.isReady(store.openingBodyRequest(for: payload)) {
+            self.shown = thread
+            return
+        }
+        preparingId = thread.id
+        preparation = Task {
+            await HTMLBodyPreparationLimit.run {
+                let payload = await store.threadDetailPayload(threadId: thread.id).payload
+                guard !Task.isCancelled else { return }
+                await HTMLBodyPreparation.prepare(store.openingBodyRequest(for: payload))
+            }
+            guard !Task.isCancelled else { return }
+            preparingId = nil
+            self.shown = store.openedThread ?? thread
+        }
     }
 }
 

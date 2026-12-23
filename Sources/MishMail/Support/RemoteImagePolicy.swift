@@ -92,4 +92,16 @@ enum RemoteImagePolicy: String, CaseIterable, Identifiable {
         let raw = defaults.string(forKey: defaultsKey) ?? RemoteImagePolicy.ask.rawValue
         return RemoteImagePolicy(rawValue: raw) ?? .ask
     }
+
+    static func allows(_ message: Message, policy: RemoteImagePolicy,
+                       vipEmails: Set<String>, messageOptIn: Bool = false,
+                       threadOptIn: Bool = false) -> Bool {
+        allows(policy: policy,
+               senderEmail: MessageParser.emailAddress(message.fromHeader),
+               vipEmails: vipEmails,
+               messageOptIn: messageOptIn,
+               threadOptIn: threadOptIn,
+               senderAuthenticated: message.senderAuth,
+               inSpam: message.labelIds.split(separator: " ").contains("SPAM"))
+    }
 }

@@ -557,6 +557,7 @@ struct ThreadListView: View {
 /// times and `ThreadListSections` / `ThreadListView` bodies zero times.
 private struct ThreadSelectionList<Content: View>: View {
     @EnvironmentObject private var listFocus: ListFocusState
+    @AppStorage("fontScale") private var fontScale = 1.0
     let onSelect: (String?) -> Void
     let content: Content
 
@@ -572,6 +573,10 @@ private struct ThreadSelectionList<Content: View>: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        // The table counts an unmeasured row at this height. The default (24)
+        // is far from a real row, and the list jumped by the difference each
+        // time rows off screen were measured again.
+        .environment(\.defaultMinListRowHeight, 30 * fontScale + 8)
         // No `.contentMargins(.top, …)`: SwiftUI writes it to the scroll
         // view's `contentInsets`, AppKit's titlebar pass resets those to zero,
         // and a list at its top jumped down and back on every update.

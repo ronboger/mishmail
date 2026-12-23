@@ -141,6 +141,8 @@ struct ThreadDetailView: View {
     @State private var pinnedScrollOffsetY: CGFloat?
     @State private var scrollDisarmGate = InlineScrollDisarmGate()
     @State private var refreshTask: Task<Void, Never>?
+    /// Prepares the card the user clicked; a later click replaces it.
+    @State private var openingTask: Task<Void, Never>?
     @State private var detailLoadGeneration = 0
     /// Content revision this pane's messages were built from, so a change to
     /// some *other* conversation never triggers a reload here.
@@ -467,6 +469,7 @@ struct ThreadDetailView: View {
                 detailLoadGeneration &+= 1
                 refreshTask?.cancel()
                 refreshTask = nil
+                openingTask?.cancel()
                 neighborPrerenderArmed = false
                 HTMLBodyNeighborPrerender.cancel()
             }
@@ -607,6 +610,7 @@ struct ThreadDetailView: View {
                         reservesReadingSpace = true
                         scrollHold.hold(message.id)
                     },
+                    onPrepareOpen: { prepareToOpen(message.id, then: $0) },
                     onReply: { onReply(message) },
                     onBlockSender: { email in
                         blockTarget = BlockTarget(email: email, thread: nil)
@@ -859,19 +863,51 @@ struct ThreadDetailView: View {
         }
     }
 
+    /// Load and paint the body of a closed card, then open it. The pane keeps
+    /// its layout until then, so the card opens at its final height.
+    private func prepareToOpen(_ id: String, then open: @escaping () -> Void) {
+        openingTask?.cancel()
+        openingTask = nil
+        if let message = messages.first(where: { $0.id == id }),
+           !Self.needsBodyLoad(message), HTMLBodyPreparation.isReady(bodyRequest(id: id)) {
+            return open()
+        }
+        openingTask = Task {
+            await HTMLBodyPreparationLimit.run {
+                await loadBodyIfNeeded(id: id)?.value
+                guard !Task.isCancelled else { return }
+                await HTMLBodyPreparation.prepare(bodyRequest(id: id))
+            }
+            guard !Task.isCancelled else { return }
+            open()
+        }
+    }
+
+    private func bodyRequest(id: String) -> HTMLBodyRequest? {
+        guard let message = messages.first(where: { $0.id == id }) else { return nil }
+        return .opening(
+            message, prep: bodyPrepByMessageId[id],
+            inlinedHTML: cidInlinedHTMLById[id], inlinedPrep: cidPrepByMessageId[id],
+            allowRemoteImages: store.allowsRemoteImages(
+                message, threadOptIn: loadRemoteImagesForThread),
+            fontScale: fontScale)
+    }
+
     /// Hydrate one message's body into `messages` when the user expands it.
-    private func loadBodyIfNeeded(id: String) {
-        guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+    /// Returns the running load, if this call started one.
+    @discardableResult
+    private func loadBodyIfNeeded(id: String) -> Task<Void, Never>? {
+        guard let idx = messages.firstIndex(where: { $0.id == id }) else { return nil }
         guard Self.needsBodyLoad(messages[idx]) else {
             // Body already present (newest message, cache hit) — still try CID
             // and missing-attachment recovery.
             recoverAttachmentsIfNeeded(id: id)
             resolveCIDImagesIfNeeded(id: id)
-            return
+            return nil
         }
-        guard !bodyLoadAttempted.contains(id) else { return }
+        guard !bodyLoadAttempted.contains(id) else { return nil }
         bodyLoadAttempted.insert(id)
-        Task {
+        return Task {
             guard let loaded = await store.messageBodyForReadingPane(id: id),
                   splitMode || store.openedThreadId == thread.id,
                   let currentIdx = messages.firstIndex(where: { $0.id == id })
@@ -1568,6 +1604,8 @@ struct MessageCard: View {
     @Binding var loadImagesForThread: Bool
     /// Runs just before this card opens or closes.
     let onWillToggle: () -> Void
+    /// Parent paints the body out of sight, then runs the closure.
+    let onPrepareOpen: (@escaping () -> Void) -> Void
     let onReply: () -> Void
     /// Parent owns the confirmation dialog for sender blocking.
     let onBlockSender: (String) -> Void
@@ -1656,6 +1694,7 @@ struct MessageCard: View {
          expandedMessageIds: Binding<Set<String>>,
          loadImagesForThread: Binding<Bool> = .constant(false),
          onWillToggle: @escaping () -> Void = {},
+         onPrepareOpen: @escaping (@escaping () -> Void) -> Void = { $0() },
          onReply: @escaping () -> Void,
          onBlockSender: @escaping (String) -> Void = { _ in },
          onNeedBody: @escaping () -> Void = {},
@@ -1673,6 +1712,7 @@ struct MessageCard: View {
         self._expandedMessageIds = expandedMessageIds
         self._loadImagesForThread = loadImagesForThread
         self.onWillToggle = onWillToggle
+        self.onPrepareOpen = onPrepareOpen
         self.onReply = onReply
         self.onBlockSender = onBlockSender
         self.onNeedBody = onNeedBody
@@ -1760,17 +1800,17 @@ struct MessageCard: View {
     }
 
     private func toggleExpanded() {
-        let willExpand = !expanded
-        // Not animated: opening this card can close a tall one above it, and
-        // interpolating both heights slides the clicked header around.
+        guard expanded else { return expandCard() }
+        // Not animated: interpolating heights slides the headers around.
         onWillToggle()
         expandedMessageIds = expandPolicy.applyingToggle(
             id: message.id, currently: expandedMessageIds)
-        if willExpand { onNeedBody() }
     }
 
     private func expandCard() {
-        if !expanded {
+        guard !expanded else { return }
+        // The card opens, and another one closes, when the body is ready.
+        onPrepareOpen {
             onWillToggle()
             expandedMessageIds = expandPolicy.applyingExpand(
                 id: message.id, currently: expandedMessageIds)
@@ -1790,13 +1830,8 @@ struct MessageCard: View {
     /// gated on Gmail's auth verdict so a spoofed From: can't fire trackers.
     private var allowRemoteImages: Bool {
         RemoteImagePolicy.allows(
-            policy: remoteImagePolicy,
-            senderEmail: MessageParser.emailAddress(message.fromHeader),
-            vipEmails: store.vipEmails,
-            messageOptIn: loadRemoteImages,
-            threadOptIn: loadImagesForThread,
-            senderAuthenticated: message.senderAuth,
-            inSpam: message.labelIds.split(separator: " ").contains("SPAM"))
+            message, policy: remoteImagePolicy, vipEmails: store.vipEmails,
+            messageOptIn: loadRemoteImages, threadOptIn: loadImagesForThread)
     }
 
     var body: some View {
@@ -1946,9 +1981,9 @@ struct MessageCard: View {
                         let preassembled = docsForScale?.readyDocument(
                             authored: useAuthoredHTML,
                             allowRemoteImages: allowRemoteImages)
-                        let bodyContentID = message.id
-                            + (useAuthoredHTML ? ":authored" : ":full")
-                            + (cidInlinedHTML != nil ? ":cid" : "")
+                        let bodyContentID = HTMLBodyRequest.contentID(
+                            messageId: message.id, authored: useAuthoredHTML,
+                            inlined: cidInlinedHTML != nil)
                         HTMLBodyView(
                             contentID: bodyContentID,
                             html: renderedHTML,
@@ -2747,6 +2782,7 @@ struct HTMLBodyView: NSViewRepresentable {
 
         override func setFrameSize(_ newSize: NSSize) {
             super.setFrameSize(newSize)
+            HTMLBodyPreparation.noteBody(width: newSize.width, in: window)
             didResize?()
         }
     }

@@ -3531,6 +3531,22 @@ struct ComposeRequest: Identifiable {
             suppressing: suppressedDraftMessageIds)
     }
 
+    func allowsRemoteImages(_ message: Message, threadOptIn: Bool = false) -> Bool {
+        let policy = UserDefaults.standard.string(forKey: RemoteImagePolicy.defaultsKey)
+            .flatMap(RemoteImagePolicy.init) ?? .ask
+        return RemoteImagePolicy.allows(message, policy: policy, vipEmails: vipEmails,
+                                        threadOptIn: threadOptIn)
+    }
+
+    /// The newest body of a conversation, as the reading pane will open it.
+    func openingBodyRequest(for payload: ThreadDetailPayload) -> HTMLBodyRequest? {
+        let newestId = ThreadMessageRoles(messages: payload.messages).lastNonDraftId
+        guard let newest = payload.messages.first(where: { $0.id == newestId }) else { return nil }
+        return .opening(newest, prep: payload.bodyPrepByMessageId[newest.id],
+                        allowRemoteImages: allowsRemoteImages(newest),
+                        fontScale: Self.readingPaneFontScale())
+    }
+
     /// Off-main body hydration for an expanded reading-pane card, including
     /// precomputed quote-trail + assembled HTML for the current font scale.
     func messageBodyForReadingPane(id: String) async -> MessageBodyLoad? {

@@ -68,43 +68,39 @@ enum HTMLBodyNeighborPrerender {
                 guard gen == generation, !Task.isCancelled else { return }
                 guard let message = ForwardComposer.newestSentMessage(
                     in: payload.messages) else { continue }
-                guard let candidate = HTMLBodyPrerenderSelection.candidate(
-                    messageId: message.id,
-                    bodyHTML: message.bodyHTML) else { continue }
-
-                let key = HTMLBodyLoadKey(
-                    contentID: candidate.contentID,
+                guard let request = HTMLBodyRequest.opening(
+                    message, prep: payload.bodyPrepByMessageId[message.id],
                     allowRemoteImages: HTMLBodyPrerenderPolicy.allowRemoteImages,
-                    fontScale: fontScale)
-                if HTMLWebViewPool.hasPrerendered(for: key) { continue }
+                    fontScale: fontScale) else { continue }
+                if HTMLWebViewPool.hasPrerendered(for: request.key) { continue }
 
-                await paintAndPark(candidate: candidate, key: key, generation: gen)
+                await paintAndPark(request) { gen == generation && !Task.isCancelled }
             }
         }
     }
 
-    private static func paintAndPark(
-        candidate: HTMLBodyPrerenderSelection.Candidate,
-        key: HTMLBodyLoadKey,
-        generation gen: Int
-    ) async {
-        guard gen == generation, !Task.isCancelled else { return }
+    static func paintAndPark(_ request: HTMLBodyRequest,
+                             isCurrent: () -> Bool) async {
+        guard isCurrent() else { return }
+        let key = request.key
+        let width = HTMLBodyPreparation.bodyWidth > 0 ? HTMLBodyPreparation.bodyWidth : 720
 
         let webView = HTMLWebViewPool.dequeue()
         webView.setValue(false, forKey: "drawsBackground")
-        // Park offscreen so layout still runs without flashing the UI.
-        webView.frame = NSRect(x: -10_000, y: -10_000, width: 720, height: 900)
+        webView.alphaValue = 1
+        webView.frame = NSRect(x: 0, y: 0, width: width, height: 900)
+        HTMLBodyPreparation.host(webView)
 
         let csp = HTMLBodyCSP.metaTag(allowRemoteImages: key.allowRemoteImages)
         let css = HTMLBodyDarkMode.injectedCSS(fontScale: key.fontScale)
-        let document = HTMLBodyDocument.assemble(
-            html: candidate.html, cspMeta: csp, styleCSS: css)
+        let document = request.preassembled ?? HTMLBodyDocument.assemble(
+            html: request.html, cspMeta: csp, styleCSS: css)
         let fallback = HTMLBodyDocument.trustedWrapper(
-            html: candidate.html, cspMeta: csp, styleCSS: css)
+            html: request.html, cspMeta: csp, styleCSS: css)
 
-        let painted: Bool = await withCheckedContinuation { continuation in
-            let loader = PrerenderNavigationLoader { success in
-                continuation.resume(returning: success)
+        let height: CGFloat? = await withCheckedContinuation { continuation in
+            let loader = PrerenderNavigationLoader { height in
+                continuation.resume(returning: height)
             }
             // Retain loader for the navigation lifetime via the delegate slot.
             objc_setAssociatedObject(
@@ -125,11 +121,15 @@ enum HTMLBodyNeighborPrerender {
             webView, prerenderLoaderAssocKey, nil,
             .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
-        guard gen == generation, !Task.isCancelled else {
+        guard isCurrent() else {
             HTMLWebViewPool.recycle(webView)
             return
         }
-        if painted {
+        if let height {
+            // Final size now, so the card that claims this view neither
+            // guesses a height nor lays the document out again.
+            webView.setFrameSize(NSSize(width: width, height: height))
+            HTMLBodyHeightCacheStore.store(height, for: key, width: width)
             HTMLWebViewPool.parkPrerender(webView, for: key)
         } else {
             HTMLWebViewPool.recycle(webView)
@@ -150,13 +150,13 @@ private final class PrerenderNavigationLoader: NSObject, WKNavigationDelegate {
     /// forever. Local loadHTMLString paints settle well under a second.
     static let timeoutSeconds: TimeInterval = 5
 
-    private let completion: (Bool) -> Void
+    private let completion: (CGFloat?) -> Void
     private var finished = false
     private var loadToken = UUID()
     private var navigationGate = HTMLNavigationIdentityGate()
     private var timeoutWork: DispatchWorkItem?
 
-    init(completion: @escaping (Bool) -> Void) {
+    init(completion: @escaping (CGFloat?) -> Void) {
         self.completion = completion
     }
 
@@ -173,7 +173,7 @@ private final class PrerenderNavigationLoader: NSObject, WKNavigationDelegate {
         // fires, a navigation that never commits, and a paint that never
         // reports all resolve the continuation as failed.
         let timeout = DispatchWorkItem { [weak self] in
-            self?.finish(false)
+            self?.finish(nil)
         }
         timeoutWork = timeout
         DispatchQueue.main.asyncAfter(
@@ -204,32 +204,33 @@ private final class PrerenderNavigationLoader: NSObject, WKNavigationDelegate {
         navigationGate.didStart(navigation)
     }
 
-    private func finish(_ success: Bool) {
+    private func finish(_ height: CGFloat?) {
         guard !finished else { return }
         finished = true
         timeoutWork?.cancel()
         timeoutWork = nil
-        completion(success)
+        completion(height)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard navigationGate.accepts(navigation) else { return }
         // Install layout measure so the DOM settles before we park.
-        webView.evaluateJavaScript(HTMLBodyLayout.installLayoutAndMeasureJS) { [weak self] _, _ in
-            self?.finish(true)
+        webView.evaluateJavaScript(HTMLBodyLayout.installLayoutAndMeasureJS) { [weak self] result, _ in
+            let height = (result as? [String: NSNumber])?["height"]?.doubleValue ?? 0
+            self?.finish(height > 0 ? HTMLBodyLayout.clampContentHeight(CGFloat(height)) : nil)
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                  withError error: Error) {
         guard navigationGate.accepts(navigation) else { return }
-        finish(false)
+        finish(nil)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
         guard navigationGate.accepts(navigation) else { return }
-        finish(false)
+        finish(nil)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,

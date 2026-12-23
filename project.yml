@@ -154,6 +154,7 @@ targets:
           # MailStore / SwiftUI-environment / WebKit pool — app target only.
           - AskMishController.swift
           - GmailFilterDisplay.swift
+          - HTMLBodyPreparation.swift
           - HTMLBodyPrerender.swift
           - QuickLookController.swift
           - WebViewPool.swift
